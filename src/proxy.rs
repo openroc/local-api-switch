@@ -1,7 +1,8 @@
-use crate::config::{decrypt_if_enc, Config, Upstream};
+use crate::config::{Config, Upstream};
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use futures_util::FutureExt;
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::server::conn::http1;
@@ -13,24 +14,36 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use parking_lot::RwLock;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-type HClient = Client<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, BoxBody<Bytes, Infallible>>;
+/// Largest body we are willing to buffer in memory (only needed when a model
+/// alias rewrite is required, i.e. the body has to be parsed as JSON).
+const MAX_BUFFERED_BODY: usize = 64 * 1024 * 1024;
+/// Rotate the request log once it grows beyond this size.
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+type HClient = Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    BoxBody<Bytes, Infallible>,
+>;
 type RespBody = BoxBody<Bytes, Infallible>;
 
-fn text_body(status: StatusCode, msg: impl Into<String>) -> Response<RespBody> {
-    Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Full::new(Bytes::from(msg.into())).map_err(|never| match never {}).boxed())
-        .unwrap()
+/// Runtime state of the listener, surfaced in the GUI.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyStatus {
+    pub bound: Option<SocketAddr>,
+    pub error: Option<String>,
 }
 
 pub struct ProxyState {
     pub config: RwLock<Config>,
     pub client: HClient,
+    pub status: RwLock<ProxyStatus>,
+    /// Bumped on every config change so the listener can rebind.
+    version_tx: watch::Sender<u64>,
 }
 
 impl ProxyState {
@@ -43,38 +56,101 @@ impl ProxyState {
             .build();
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(16)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build(https);
-        Ok(Arc::new(Self { config: RwLock::new(config), client }))
+        let (version_tx, _) = watch::channel(0);
+        Ok(Arc::new(Self {
+            config: RwLock::new(config),
+            client,
+            status: RwLock::new(ProxyStatus::default()),
+            version_tx,
+        }))
+    }
+
+    /// Notify the listener that the configuration changed.
+    pub fn bump_version(&self) {
+        self.version_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
 pub async fn serve(state: Arc<ProxyState>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-    let (bind, port) = {
-        let cfg = state.config.read();
-        (cfg.bind.clone(), cfg.port)
-    };
-    let addr: SocketAddr = format!("{bind}:{port}").parse()
-        .with_context(|| format!("无效监听地址 {bind}:{port}"))?;
-    let listener = TcpListener::bind(addr).await
-        .with_context(|| format!("无法监听 {addr}（端口可能被占用）"))?;
-    eprintln!("[local-api-switch] 监听 http://{addr}");
+    let mut version_rx = state.version_tx.subscribe();
+    let mut listener: Option<Arc<TcpListener>> = None;
+    let mut bound_addr: Option<SocketAddr> = None;
 
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        // The proxy is intentionally loopback-only: it injects upstream keys
+        // without asking the caller for a credential.
+        let port = state.config.read().port;
+        let addr: SocketAddr = format!("127.0.0.1:{port}")
+            .parse()
+            .with_context(|| format!("无效监听端口 {port}"))?;
+
+        if bound_addr != Some(addr) {
+            match TcpListener::bind(addr).await {
+                Ok(l) => {
+                    crate::config::log_line(&format!("[local-api-switch] 监听 http://{addr}"));
+                    listener = Some(Arc::new(l));
+                    bound_addr = Some(addr);
+                    {
+                        let mut st = state.status.write();
+                        st.bound = Some(addr);
+                        st.error = None;
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("无法监听 {addr}（端口可能被占用）: {e}");
+                    crate::config::log_line(&format!("[local-api-switch] {msg}"));
+                    {
+                        let mut st = state.status.write();
+                        st.bound = None;
+                        st.error = Some(msg);
+                    }
+                    listener = None;
+                    bound_addr = None;
+                    // Retry later: the user may free the port or change it in the GUI.
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let listener = listener.clone().expect("listener bound");
         tokio::select! {
-            _ = shutdown.changed() => { break; }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { break; }
+            }
+            _ = version_rx.changed() => {
+                // Configuration changed: re-evaluate the listen address.
+                continue;
+            }
             accept = listener.accept() => {
                 let (stream, _peer) = match accept { Ok(v) => v, Err(_) => continue };
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req| {
-                        let state = state.clone();
-                        async move { Ok::<_, Infallible>(handle(req, state).await) }
-                    });
-                    let _ = http1::Builder::new()
-                        .keep_alive(true)
-                        .serve_connection(io, svc)
-                        .await;
+                    // One malformed request must never take the whole proxy down.
+                    let result = AssertUnwindSafe(async {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req| {
+                            let state = state.clone();
+                            async move { Ok::<_, Infallible>(handle(req, state).await) }
+                        });
+                        let _ = http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(io, svc)
+                            .await;
+                    })
+                    .catch_unwind()
+                    .await;
+                    if result.is_err() {
+                        crate::config::log_line("[local-api-switch] 连接处理异常已隔离");
+                    }
                 });
             }
         }
@@ -90,6 +166,12 @@ fn log_request(state: &ProxyState, line: &str) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        // Keep the log bounded: rotate once it grows too large.
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > MAX_LOG_BYTES {
+                let _ = std::fs::rename(&path, path.with_extension("log.1"));
+            }
+        }
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{}", line);
@@ -97,10 +179,22 @@ fn log_request(state: &ProxyState, line: &str) {
     }
 }
 
+/// Headers that must not be forwarded between the two hops.
 const HOP_BY_HOP: &[&str] = &[
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
+    "te", "trailer", "transfer-encoding", "upgrade",
 ];
+
+fn json_body(status: StatusCode, code: &str, msg: &str) -> Response<RespBody> {
+    let payload = serde_json::json!({ "error": { "message": msg, "type": code } });
+    let bytes = Bytes::from(payload.to_string());
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CONTENT_LENGTH, bytes.len())
+        .body(Full::new(bytes).map_err(|never| match never {}).boxed())
+        .unwrap()
+}
 
 async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<RespBody> {
     let started = std::time::Instant::now();
@@ -110,12 +204,13 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
 
     if path == "/health" || path == "/_health" {
         let active = state.config.read().active().map(|u| u.name.clone()).unwrap_or_default();
-        let escaped = active.replace('\\', "\\\\").replace('"', "\\\"");
+        let payload = serde_json::json!({ "status": "ok", "active": active });
+        let bytes = Bytes::from(payload.to_string());
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(Full::new(Bytes::from(format!(r#"{{"status":"ok","active":"{escaped}"}}"#)))
-                .map_err(|never| match never {}).boxed())
+            .header(CONTENT_LENGTH, bytes.len())
+            .body(Full::new(bytes).map_err(|never| match never {}).boxed())
             .unwrap();
     }
 
@@ -124,33 +219,101 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
         let cfg = state.config.read();
         match cfg.active().cloned() {
             Some(u) => u,
-            None => return text_body(StatusCode::SERVICE_UNAVAILABLE, "没有可用的上游，请在托盘配置并选择一个上游"),
+            None => {
+                return json_body(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no_upstream",
+                    "没有可用的上游，请在托盘配置并选择一个上游",
+                );
+            }
         }
     };
 
     let target = match build_target(&upstream, &path, &query) {
         Ok(v) => v,
-        Err(msg) => return text_body(StatusCode::BAD_REQUEST, msg),
+        Err(msg) => return json_body(StatusCode::BAD_REQUEST, "invalid_target", &msg),
     };
 
-    let body = match req.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(_) => return text_body(StatusCode::BAD_REQUEST, "读取请求体失败"),
-    };
-    let body_len = body.len();
-    let body = if !upstream.model_map.is_empty() && body_len > 0 {
-        rewrite_model(&body, &upstream.model_map)
+    // Collect the client's headers: they must reach the upstream, otherwise
+    // Content-Type / Accept / custom headers silently disappear.
+    let client_headers: Vec<(HeaderName, HeaderValue)> = req
+        .headers()
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            !HOP_BY_HOP.contains(&n) && n != "host" && n != CONTENT_LENGTH.as_str()
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let client_content_length: Option<u64> = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok());
+    let is_json = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("json"))
+        .unwrap_or(false);
+
+    // A model alias can only be rewritten when the payload is JSON.
+    let needs_rewrite = !upstream.model_map.is_empty() && is_json;
+
+    let (body, body_len, streamed): (RespBody, usize, bool) = if needs_rewrite {
+        let collected = match Limited::new(req.into_body(), MAX_BUFFERED_BODY)
+            .collect()
+            .await
+        {
+            Ok(b) => b.to_bytes(),
+            Err(_) => {
+                return json_body(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "body_too_large",
+                    "请求体过大，无法在内存中改写模型名",
+                );
+            }
+        };
+        let rewritten = rewrite_model(&collected, &upstream.model_map);
+        // The rewritten body can differ in length from the original one, so the
+        // Content-Length must be derived from the bytes actually sent.
+        let len = rewritten.len();
+        (
+            Full::new(rewritten).map_err(|never| match never {}).boxed(),
+            len,
+            false,
+        )
     } else {
-        body
+        // Stream the body through untouched: no memory blow-up on large uploads.
+        let len = client_content_length.unwrap_or(0) as usize;
+        let body = StreamBody::new(streaming_frames(req.into_body())).boxed();
+        (body, len, true)
     };
 
     let mut out = Request::builder().method(method.clone()).uri(target);
-    for (name, value) in req_headers_for(&upstream, body.len()) {
+    let up_headers = upstream_headers(&upstream);
+    for (name, value) in client_headers {
+        // Headers coming from the upstream configuration win over the client's.
+        if up_headers.iter().any(|(n, _)| n == &name) {
+            continue;
+        }
         out = out.header(name, value);
     }
-    let out = match out.body(Full::new(body).map_err(|never| match never {}).boxed()) {
+    for (name, value) in up_headers {
+        out = out.header(name, value);
+    }
+    if !streamed {
+        if let Ok(v) = HeaderValue::from_str(&body_len.to_string()) {
+            out = out.header(CONTENT_LENGTH, v);
+        }
+    } else if let Some(len) = client_content_length {
+        if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+            out = out.header(CONTENT_LENGTH, v);
+        }
+    }
+    let out = match out.body(body) {
         Ok(v) => v,
-        Err(e) => return text_body(StatusCode::BAD_REQUEST, format!("构造上游请求失败: {e}")),
+        Err(e) => return json_body(StatusCode::BAD_REQUEST, "build_failed", &format!("构造上游请求失败: {e}")),
     };
 
     let timeout = if upstream.timeout_secs > 0 {
@@ -175,16 +338,23 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
         }
         let upstream_body = resp.into_body();
         if is_sse {
+            // Stream chunks straight through; dropping the body cancels the upstream request.
             let stream = streaming_frames(upstream_body);
-            Ok(builder.body(StreamBody::new(stream).boxed()).map_err(|e| e.to_string())?)
+            builder
+                .body(StreamBody::new(stream).boxed())
+                .map_err(|e| e.to_string())
         } else {
             let bytes = upstream_body.collect().await
                 .map_err(|e| format!("读取上游响应失败: {e}"))?.to_bytes();
-            let bytes = if status.is_success() && !upstream.model_map.is_empty() {
-                rewrite_response_model(&bytes, &upstream.model_map)
-            } else { bytes };
+            let bytes = if status.is_success() {
+                rewrite_response(&bytes, &upstream.model_map, response_path(&path))
+            } else {
+                bytes
+            };
             builder = builder.header(CONTENT_LENGTH, bytes.len());
-            Ok(builder.body(Full::new(bytes).map_err(|never| match never {}).boxed()).map_err(|e| e.to_string())?)
+            builder
+                .body(Full::new(bytes).map_err(|never| match never {}).boxed())
+                .map_err(|e| e.to_string())
         }
     };
 
@@ -200,7 +370,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
         Ok(r) => r,
         Err(msg) => {
             log_request(&state, &format!("{} {} {} -> 502 ({}) [{:.2}s]", method, path, upstream.name, msg, started.elapsed().as_secs_f64()));
-            return text_body(StatusCode::BAD_GATEWAY, msg);
+            return json_body(StatusCode::BAD_GATEWAY, "upstream_error", &msg);
         }
     };
     let status = resp.status();
@@ -208,7 +378,13 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
     resp
 }
 
-fn req_headers_for(upstream: &Upstream, body_len: usize) -> Vec<(HeaderName, HeaderValue)> {
+fn response_path(path: &str) -> &str {
+    path
+}
+
+/// Headers contributed by the upstream configuration: static headers plus the
+/// injected API key. They override the client's values for the same name.
+fn upstream_headers(upstream: &Upstream) -> Vec<(HeaderName, HeaderValue)> {
     let mut out: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for (k, v) in &upstream.headers {
         if HOP_BY_HOP.contains(&k.to_ascii_lowercase().as_str()) {
@@ -218,14 +394,20 @@ fn req_headers_for(upstream: &Upstream, body_len: usize) -> Vec<(HeaderName, Hea
             out.push((name, val));
         }
     }
-    if body_len > 0 {
-        if let Ok(v) = HeaderValue::from_str(&body_len.to_string()) {
-            out.push((CONTENT_LENGTH, v));
-        }
-    }
-    let key = decrypt_if_enc(&upstream.api_key).unwrap_or_default();
-    if !key.is_empty() {
-        let header = if upstream.auth_header.trim().is_empty() { "Authorization" } else { &upstream.auth_header };
+    let key = upstream.api_key.as_str();
+    if key.starts_with("enc:") {
+        // The key could not be decrypted when the config was loaded: sending the
+        // ciphertext would be worse than sending nothing.
+        crate::config::log_line(&format!(
+            "[local-api-switch] 上游 {} 的 API Key 仍处于加密状态（解密失败），未注入鉴权头",
+            upstream.name
+        ));
+    } else if !key.is_empty() {
+        let header = if upstream.auth_header.trim().is_empty() {
+            "Authorization"
+        } else {
+            &upstream.auth_header
+        };
         let value = format!("{}{}", upstream.auth_prefix, key);
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(header.as_bytes()), HeaderValue::from_str(&value)) {
             out.retain(|(n, _)| n != &name);
@@ -244,7 +426,11 @@ fn build_target(upstream: &Upstream, path: &str, query: &str) -> std::result::Re
     // If the upstream base already ends with /v1, strip the leading /v1 to avoid /v1/v1/...
     let base_has_v1 = prefix.ends_with("/v1");
     let rest = if base_has_v1 {
-        if path == "/v1" { "" } else { path.strip_prefix("/v1/").unwrap_or(path.trim_start_matches('/')) }
+        if path == "/v1" {
+            ""
+        } else {
+            path.strip_prefix("/v1/").unwrap_or(path.trim_start_matches('/'))
+        }
     } else {
         path.trim_start_matches('/')
     };
@@ -271,11 +457,44 @@ fn rewrite_model(body: &[u8], map: &std::collections::HashMap<String, String>) -
     Bytes::copy_from_slice(body)
 }
 
-fn rewrite_response_model(body: &[u8], map: &std::collections::HashMap<String, String>) -> Bytes {
+/// Rewrite the upstream's real model name back to the alias the client knows.
+/// `path` decides which shape is handled:
+///  - `/v1/models` responses list models under `data[].id`
+///  - chat/embedding responses carry a single `model` field
+fn rewrite_response(body: &[u8], map: &std::collections::HashMap<String, String>, path: &str) -> Bytes {
+    if map.is_empty() {
+        return Bytes::copy_from_slice(body);
+    }
     let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Bytes::copy_from_slice(body);
     };
-    let rev: std::collections::HashMap<&str, &str> = map.iter().map(|(k, v)| (v.as_str(), k.as_str())).collect();
+    // real model name -> alias. Only unambiguous mappings are applied.
+    let mut rev: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut ambiguous: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (alias, real) in map.iter() {
+        if rev.insert(real.as_str(), alias.as_str()).is_some() {
+            ambiguous.insert(real.as_str());
+        }
+    }
+    for real in &ambiguous {
+        rev.remove(real);
+    }
+
+    if path.ends_with("/models") {
+        if let Some(items) = json.get_mut("data").and_then(|v| v.as_array_mut()) {
+            for item in items.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                        if let Some(alias) = rev.get(id) {
+                            obj.insert("id".into(), serde_json::Value::String((*alias).to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        return Bytes::from(serde_json::to_vec(&json).unwrap_or_else(|_| body.to_vec()));
+    }
+
     match &mut json {
         serde_json::Value::Object(obj) => {
             if let Some(model) = obj.get("model").and_then(|v| v.as_str()) {

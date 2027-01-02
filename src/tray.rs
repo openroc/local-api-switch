@@ -1,19 +1,25 @@
-use crate::config::{decrypt_if_enc, encrypt_secret, set_auto_start, Config, Upstream};
+use crate::config::{set_auto_start, Config, Upstream};
 use crate::proxy::ProxyState;
 use anyhow::Result;
 use eframe::egui;
 use std::collections::HashMap;
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::{mpsc::{channel, Receiver}, Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, Submenu};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub const MENU_SETTINGS: &str = "settings";
 pub const MENU_QUIT: &str = "quit";
 pub const MENU_AUTOSTART: &str = "autostart";
 pub const MENU_PREFIX: &str = "upstream::";
 
-pub enum Event {
-    Quit,
+/// Events coming from the tray icon / tray menu.
+///
+/// `muda` and `tray-icon` stop feeding their own `receiver()` channels as soon
+/// as an event handler is installed, so every event is funnelled through this
+/// private channel and picked up by the egui event loop.
+enum UiEvent {
+    Menu(String),
+    TrayClick,
 }
 
 const PRESETS: &[(&str, &str, &str, &str)] = &[
@@ -22,15 +28,107 @@ const PRESETS: &[(&str, &str, &str, &str)] = &[
     ("OpenAI 兼容通用", "https://api.openai.com/v1", "Authorization", "Bearer "),
 ];
 
+/// System fonts that cover CJK, in priority order (file name, face index).
+///
+/// egui's bundled fonts only contain Latin glyphs, so without one of these the
+/// Chinese UI is rendered as empty boxes.
+const CJK_FONT_CANDIDATES: &[(&str, u32)] = &[
+    ("msyh.ttc", 0),          // 微软雅黑
+    ("NotoSansSC-VF.ttf", 0), // Noto Sans SC
+    ("simhei.ttf", 0),        // 黑体
+    ("Deng.ttf", 0),          // 等线
+    ("simsun.ttc", 0),        // 宋体
+];
+
+/// Install a CJK-capable system font as a fallback for the built-in fonts.
+///
+/// The font is appended to the family chains, so Latin text keeps its original
+/// look and only characters the bundled fonts lack fall back to it.
+fn install_cjk_font(ctx: &egui::Context) -> Option<String> {
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+    for (file, index) in CJK_FONT_CANDIDATES {
+        let path = fonts_dir.join(file);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let name = format!("cjk-{file}");
+        let data = egui::FontData::from_blob(std::sync::Arc::new(bytes), *index);
+        let mut defs = ctx.fonts(|f| f.definitions().clone());
+        defs.font_data.insert(name.clone(), std::sync::Arc::new(data));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            defs.families.entry(family).or_default().push(name.clone());
+        }
+        ctx.set_fonts(defs);
+        // Prove that the font really works instead of assuming it.
+        let has_cjk = ctx.fonts_mut(|f| {
+            let id = egui::FontId::proportional(12.0);
+            f.has_glyph(&id, '设') && f.has_glyph(&id, '转')
+        });
+        if has_cjk {
+            return Some(file.to_string());
+        }
+        crate::config::log_line(&format!(
+            "字体 {file} 已载入但缺少中文字形，尝试下一个候选字体"
+        ));
+        // Drop the useless font again so it does not pile up in the chain.
+        let mut defs = ctx.fonts(|f| f.definitions().clone());
+        defs.font_data.remove(&name);
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            if let Some(chain) = defs.families.get_mut(&family) {
+                chain.retain(|f| f != &name);
+            }
+        }
+        ctx.set_fonts(defs);
+    }
+    None
+}
+
+/// What a tray-menu id means.
+///
+/// The mapping is kept out of the egui event loop on purpose: it is the part
+/// that decides which upstream a click selects, so it must be testable
+/// without a GUI.
+#[derive(Debug, Clone, PartialEq)]
+enum MenuAction {
+    SelectUpstream(String),
+    OpenSettings,
+    ToggleAutostart,
+    Quit,
+}
+
+/// Translate a muda menu id into an action.
+///
+/// Unknown ids are rejected instead of being treated as "select upstream",
+/// so a foreign or malformed event can never switch the active upstream.
+fn parse_menu_action(id: &str) -> Option<MenuAction> {
+    if let Some(upstream_id) = id.strip_prefix(MENU_PREFIX) {
+        if upstream_id.is_empty() {
+            return None;
+        }
+        return Some(MenuAction::SelectUpstream(upstream_id.to_string()));
+    }
+    match id {
+        MENU_SETTINGS => Some(MenuAction::OpenSettings),
+        MENU_AUTOSTART => Some(MenuAction::ToggleAutostart),
+        MENU_QUIT => Some(MenuAction::Quit),
+        _ => None,
+    }
+}
+
 struct TrayApp {
     state: Arc<ProxyState>,
-    tx: std_mpsc::Sender<Event>,
+    rx: Receiver<UiEvent>,
     tray: Option<TrayIcon>,
     ctx: Option<egui::Context>,
-    _menu: Option<Menu>,
+    menu: Option<Menu>,
     error: Option<String>,
     notice: Option<String>,
     selected: usize,
+    /// Editable copy of the configuration. API keys are kept in plain text in
+    /// memory (and encrypted with DPAPI only when written to disk).
     draft: Vec<Upstream>,
     draft_active_id: String,
     draft_port: u16,
@@ -38,20 +136,51 @@ struct TrayApp {
     headers_text: String,
     models_text: String,
     preset_idx: usize,
+    /// Set once the user asked for a real shutdown; the window close request
+    /// is then honoured instead of being turned into "hide to tray".
+    quitting: bool,
+    /// Set once the settings window was opened on purpose. Until then the
+    /// window must stay in the tray: eframe shows the window after the first
+    /// frame regardless of `with_visible(false)`.
+    window_shown: bool,
 }
 
-pub fn run(state: Arc<ProxyState>, tx: std_mpsc::Sender<Event>, rx: std_mpsc::Receiver<Event>) -> Result<()> {
+pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> {
+    let (tx, rx) = channel::<UiEvent>();
+    let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+
+    {
+        let tx = tx.clone();
+        let slot = ctx_slot.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |ev| {
+            let _ = tx.send(UiEvent::Menu(ev.id.0.clone()));
+            wake(&slot);
+        })));
+    }
+    {
+        let tx = tx.clone();
+        let slot = ctx_slot.clone();
+        TrayIconEvent::set_event_handler(Some(move |ev| {
+            if let TrayIconEvent::Click { button, button_state, .. } = ev {
+                if button == MouseButton::Left && button_state == MouseButtonState::Down {
+                    let _ = tx.send(UiEvent::TrayClick);
+                }
+            }
+            wake(&slot);
+        }));
+    }
+    drop(tx);
+
+    let cfg = state.config.read().clone();
     let icon = make_icon();
-    let (menu, _) = build_menu(&state.config.read());
-    let tooltip = format!("local-api-switch · 127.0.0.1:{}", state.config.read().port);
+    let menu = build_menu(&cfg);
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_icon(icon)
-        .with_tooltip(tooltip)
-        .with_menu_on_left_click(true)
+        .with_tooltip(format!("local-api-switch · 127.0.0.1:{}", cfg.port))
+        .with_menu_on_left_click(false)
         .build()?;
 
-    let cfg = state.config.read().clone();
     let headers_text = kv_to_text(&cfg.upstreams.first().map(|u| u.headers.clone()).unwrap_or_default());
     let models_text = kv_to_text(&cfg.upstreams.first().map(|u| u.model_map.clone()).unwrap_or_default());
     let mut app = TrayApp {
@@ -61,40 +190,58 @@ pub fn run(state: Arc<ProxyState>, tx: std_mpsc::Sender<Event>, rx: std_mpsc::Re
         draft_autostart: cfg.auto_start,
         selected: 0,
         state,
-        tx,
+        rx,
         tray: Some(tray),
         ctx: None,
-        _menu: Some(menu),
-        error: None,
+        menu: Some(menu),
+        error: start_warning,
         notice: None,
         headers_text,
         models_text,
         preset_idx: 0,
+        quitting: false,
+        window_shown: false,
     };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([820.0, 580.0])
+            .with_inner_size([860.0, 620.0])
             .with_title("API 转发层设置")
             .with_visible(false)
             .with_taskbar(false),
         ..Default::default()
     };
 
+    let slot = ctx_slot.clone();
     eframe::run_native(
         "API 转发层设置",
         options,
         Box::new(move |cc| {
-            let ctx_wake = cc.egui_ctx.clone();
-            MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |_| ctx_wake.request_repaint())));
-            let ctx_wake2 = cc.egui_ctx.clone();
-            TrayIconEvent::set_event_handler(Some(move |_| ctx_wake2.request_repaint()));
             app.ctx = Some(cc.egui_ctx.clone());
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(cc.egui_ctx.clone());
+            }
+            match install_cjk_font(&cc.egui_ctx) {
+                Some(file) => crate::config::log_line(&format!("中文字体已载入: {file}")),
+                None => crate::config::log_line(
+                    "未找到可用的中文字体，界面中的中文可能显示为方块",
+                ),
+            }
             Ok(Box::new(app))
         }),
-    ).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let _ = rx;
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+/// Wake the egui loop so a tray event is processed without waiting for the
+/// next scheduled repaint.
+fn wake(slot: &Arc<Mutex<Option<egui::Context>>>) {
+    if let Ok(guard) = slot.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 fn make_icon() -> Icon {
@@ -117,9 +264,8 @@ fn make_icon() -> Icon {
     Icon::from_rgba(rgba, size, size).expect("内置托盘图标")
 }
 
-fn build_menu(cfg: &Config) -> (Menu, String) {
+fn build_menu(cfg: &Config) -> Menu {
     let menu = Menu::new();
-    let active = cfg.active_id.clone();
     if cfg.upstreams.is_empty() {
         let _ = menu.append(&MenuItem::new("(未配置上游，点「设置」添加)", true, None));
     } else {
@@ -142,7 +288,7 @@ fn build_menu(cfg: &Config) -> (Menu, String) {
         .build();
     let _ = menu.append(&autostart);
     let _ = menu.append(&MenuItem::with_id(MENU_QUIT, "退出", true, None));
-    (menu, active)
+    menu
 }
 
 fn kv_to_text(map: &HashMap<String, String>) -> String {
@@ -196,34 +342,81 @@ impl TrayApp {
     }
 
     fn refresh_menu(&mut self, cfg: &Config) {
-        let (menu, _) = build_menu(cfg);
+        let menu = build_menu(cfg);
+        let bound = self
+            .state
+            .status
+            .read()
+            .bound
+            .map(|a| a.port().to_string())
+            .unwrap_or_else(|| cfg.port.to_string());
         if let Some(tray) = &self.tray {
-            tray.set_menu(Some(Box::new(menu.clone())));
-            let _ = tray.set_tooltip(Some(format!("local-api-switch · 127.0.0.1:{}", cfg.port)));
+            let _ = tray.set_menu(Some(Box::new(menu.clone())));
+            let _ = tray.set_tooltip(Some(format!("local-api-switch · 127.0.0.1:{bound}")));
         }
-        self._menu = Some(menu);
+        self.menu = Some(menu);
+    }
+
+    fn show_window(&mut self) {
+        self.window_shown = true;
+        if let Some(ctx) = &self.ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// Keep the settings window out of sight until the user asks for it.
+    ///
+    /// eframe creates the window hidden but shows it after the first painted
+    /// frame (`post_rendering` calls `window.set_visible(true)`), so
+    /// `with_visible(false)` alone is not enough for a tray-only app.
+    ///
+    /// The visibility of the root viewport is not reported back through
+    /// `ViewportInfo`, so the command is sent unconditionally instead of
+    /// guessing from the input state.
+    fn keep_hidden_until_opened(&mut self, ctx: &egui::Context) {
+        if self.window_shown || self.quitting {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Turn a window-close request into "hide to tray" unless the user asked
+    /// for a real shutdown.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.quitting {
+            return;
+        }
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        if requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_shown = false;
+            self.notice = Some("窗口已隐藏到托盘（托盘图标可再次打开，菜单「退出」可彻底关闭）".into());
+        }
     }
 
     fn save_draft(&mut self) {
-        if let Err(e) = self.try_save_draft() {
-            self.error = Some(format!("{e:#}"));
-        } else {
-            self.error = None;
-            self.notice = Some("已保存，托盘菜单已更新".into());
+        match self.try_save_draft() {
+            Ok(warning) => {
+                self.error = warning;
+                self.notice = Some("已保存，转发层已生效".into());
+            }
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                self.notice = None;
+            }
         }
     }
 
-    fn try_save_draft(&mut self) -> Result<()> {
+    /// Persist the draft. Returns `Ok(Some(warning))` when the configuration was
+    /// saved but a side task (boot autostart) failed.
+    fn try_save_draft(&mut self) -> Result<Option<String>> {
         self.save_editor();
-        let mut draft = self.draft.clone();
-        for u in &mut draft {
-            let plain = decrypt_if_enc(&u.api_key).unwrap_or_else(|_| u.api_key.clone());
-            u.api_key = encrypt_secret(&plain)?;
-        }
         let mut cfg = Config {
             port: self.draft_port,
             bind: self.state.config.read().bind.clone(),
-            upstreams: draft,
+            upstreams: self.draft.clone(),
             active_id: self.draft_active_id.clone(),
             auto_start: self.draft_autostart,
             log_requests: self.state.config.read().log_requests,
@@ -231,79 +424,142 @@ impl TrayApp {
         if cfg.active_id.is_empty() || !cfg.upstreams.iter().any(|u| u.id == cfg.active_id) {
             cfg.active_id = cfg.upstreams.first().map(|u| u.id.clone()).unwrap_or_default();
         }
-        set_auto_start(cfg.auto_start)?;
+        // A failing autostart toggle must not block the upstream configuration.
+        let mut warning = None;
+        if let Err(e) = set_auto_start(cfg.auto_start) {
+            warning = Some(format!("开机自启设置失败（上游配置已正常保存）: {e:#}"));
+            cfg.auto_start = self.state.config.read().auto_start;
+        }
         cfg.save()?;
         *self.state.config.write() = cfg.clone();
         self.draft = cfg.upstreams.clone();
         self.draft_active_id = cfg.active_id.clone();
+        self.draft_autostart = cfg.auto_start;
+        // The listener may have to move to another port.
+        self.state.bump_version();
         self.refresh_menu(&cfg);
-        Ok(())
+        Ok(warning)
     }
 
     fn switch_to(&mut self, id: &str) {
-        {
-            let mut cfg = self.state.config.write();
-            if !cfg.upstreams.iter().any(|u| u.id == id) { return; }
-            cfg.active_id = id.to_string();
-            if let Err(e) = cfg.save() {
-                self.error = Some(format!("保存选择失败: {e:#}"));
+        let cfg = {
+            let mut guard = self.state.config.write();
+            if !guard.upstreams.iter().any(|u| u.id == id) {
                 return;
             }
+            guard.active_id = id.to_string();
+            guard.clone()
+        };
+        let name = cfg
+            .upstreams
+            .iter()
+            .find(|u| u.id == id)
+            .map(|u| u.name.clone())
+            .unwrap_or_default();
+        if let Err(e) = cfg.save() {
+            self.error = Some(format!("保存选择失败: {e:#}"));
+            return;
         }
-        let cfg = self.state.config.read().clone();
         self.refresh_menu(&cfg);
         self.draft_active_id = id.to_string();
         self.error = None;
+        self.notice = Some(format!("已切换到上游：{name}"));
     }
 
-    fn poll_menu(&mut self) {
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            let id = ev.id().as_ref();
-            if let Some(uid) = id.strip_prefix(MENU_PREFIX) {
-                self.switch_to(uid);
-            } else if id == MENU_SETTINGS {
-                self.sync_from_config();
-                if let Some(ctx) = &self.ctx {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-            } else if id == MENU_AUTOSTART {
-                let next = !self.state.config.read().auto_start;
-                if let Err(e) = set_auto_start(next) {
-                    self.error = Some(format!("设置开机自启失败: {e:#}"));
-                } else {
-                    let cfg = {
-                        let mut guard = self.state.config.write();
-                        guard.auto_start = next;
-                        if let Err(e) = guard.save() {
-                            self.error = Some(format!("{e:#}"));
-                        }
-                        guard.clone()
-                    };
-                    self.draft_autostart = next;
-                    self.refresh_menu(&cfg);
-                }
-            } else if id == MENU_QUIT {
-                let _ = self.tx.send(Event::Quit);
-                if let Some(ctx) = &self.ctx {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    fn toggle_autostart(&mut self) {
+        let current = self.state.config.read().auto_start;
+        let next = !current;
+        if let Err(e) = set_auto_start(next) {
+            self.error = Some(format!("设置开机自启失败: {e:#}"));
+            return;
+        }
+        let cfg = {
+            let mut guard = self.state.config.write();
+            guard.auto_start = next;
+            guard.clone()
+        };
+        if let Err(e) = cfg.save() {
+            self.error = Some(format!("保存自启状态失败: {e:#}"));
+            return;
+        }
+        self.draft_autostart = next;
+        self.refresh_menu(&cfg);
+        self.error = None;
+        self.notice = Some(if next {
+            "已开启开机自启".into()
+        } else {
+            "已关闭开机自启".into()
+        });
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                UiEvent::Menu(id) => match parse_menu_action(&id) {
+                    Some(MenuAction::SelectUpstream(uid)) => {
+                        crate::config::log_line(&format!("托盘菜单：切换上游 {uid}"));
+                        self.switch_to(&uid);
+                    }
+                    Some(MenuAction::OpenSettings) => {
+                        crate::config::log_line("托盘菜单：打开设置窗口");
+                        self.sync_from_config();
+                        self.show_window();
+                    }
+                    Some(MenuAction::ToggleAutostart) => {
+                        crate::config::log_line("托盘菜单：切换开机自启");
+                        self.toggle_autostart();
+                    }
+                    Some(MenuAction::Quit) => {
+                        crate::config::log_line("托盘菜单：退出");
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    None => {
+                        crate::config::log_line(&format!("托盘菜单：忽略未知菜单项 {id}"));
+                    }
+                },
+                UiEvent::TrayClick => {
+                    crate::config::log_line("托盘图标：单击打开设置窗口");
+                    self.sync_from_config();
+                    self.show_window();
                 }
             }
         }
-        while TrayIconEvent::receiver().try_recv().is_ok() {}
     }
 }
 
 impl eframe::App for TrayApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_menu();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+        self.keep_hidden_until_opened(ctx);
+        self.handle_close_request(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ui.ctx());
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("API 转发层 · 本地 127.0.0.1 代理");
             ui.small("APP 只需指向本地端口，托盘切换后面实际使用的上游；在途请求不会被切换打断。");
             ui.separator();
+
+            let (bound, proxy_error) = {
+                let st = self.state.status.read();
+                (st.bound.map(|a| a.to_string()), st.error.clone())
+            };
+            ui.horizontal(|ui| {
+                ui.label("监听地址");
+                match &bound {
+                    Some(addr) => {
+                        ui.label(egui::RichText::new(addr.clone()).strong().color(egui::Color32::from_rgb(40, 170, 90)));
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("未监听（端口被占用？）").strong().color(egui::Color32::RED));
+                    }
+                }
+                if let Some(e) = &proxy_error {
+                    ui.colored_label(egui::Color32::RED, e);
+                }
+            });
 
             ui.horizontal(|ui| {
                 ui.label("监听端口");
@@ -376,8 +632,13 @@ impl eframe::App for TrayApp {
                     if ui.button("设为此上游").clicked() {
                         let new_id = self.draft.get(self.selected).map(|u| u.id.clone());
                         if let Some(id) = new_id {
-                            if let Err(e) = self.try_save_draft() { self.error = Some(format!("{e:#}")); }
-                            else { self.switch_to(&id); self.notice = Some("已切换".into()); }
+                            match self.try_save_draft() {
+                                Ok(warning) => {
+                                    self.error = warning;
+                                    self.switch_to(&id);
+                                }
+                                Err(e) => { self.error = Some(format!("{e:#}")); }
+                            }
                         }
                     }
                 });
@@ -396,11 +657,8 @@ impl eframe::App for TrayApp {
                         });
                         ui.horizontal(|ui| {
                             ui.label("API Key");
-                            let mut plain = decrypt_if_enc(&u.api_key).unwrap_or_else(|_| u.api_key.clone());
-                            if ui.add(egui::TextEdit::singleline(&mut plain).password(true).desired_width(320.0)).changed() {
-                                u.api_key = plain;
-                            }
-                            ui.small("保存时本机 DPAPI 加密");
+                            ui.add(egui::TextEdit::singleline(&mut u.api_key).password(true).desired_width(320.0));
+                            ui.small("保存时本机 DPAPI 加密落盘");
                         });
                         ui.horizontal(|ui| {
                             ui.label("鉴权头");
@@ -421,5 +679,47 @@ impl eframe::App for TrayApp {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tray menu is the only way to switch upstreams, so the id -> action
+    /// mapping must be exact: a wrong mapping switches the wrong upstream or
+    /// quits the app by accident.
+    #[test]
+    fn maps_menu_ids_to_actions() {
+        assert_eq!(
+            parse_menu_action("upstream::u123"),
+            Some(MenuAction::SelectUpstream("u123".into()))
+        );
+        assert_eq!(parse_menu_action(MENU_SETTINGS), Some(MenuAction::OpenSettings));
+        assert_eq!(
+            parse_menu_action(MENU_AUTOSTART),
+            Some(MenuAction::ToggleAutostart)
+        );
+        assert_eq!(parse_menu_action(MENU_QUIT), Some(MenuAction::Quit));
+        // Foreign or malformed ids must never be treated as an upstream.
+        assert_eq!(parse_menu_action("upstream::"), None);
+        assert_eq!(parse_menu_action("something-else"), None);
+        assert_eq!(parse_menu_action(""), None);
+    }
+
+    /// The key/value editor is how headers and model aliases are entered; a
+    /// parsing slip here silently drops configuration.
+    #[test]
+    fn kv_editor_round_trips() {
+        let mut map = HashMap::new();
+        map.insert("X-Custom".to_string(), "v1".to_string());
+        map.insert("Content-Type".to_string(), "application/json".to_string());
+        let text = kv_to_text(&map);
+        assert_eq!(text_to_kv(&text), map);
+        // Comments and blank lines are ignored; keys and values are trimmed.
+        let parsed = text_to_kv("# comment\n\nA = 1\nB=2\nbroken-line\n");
+        assert_eq!(parsed.get("A").map(String::as_str), Some("1"));
+        assert_eq!(parsed.get("B").map(String::as_str), Some("2"));
+        assert_eq!(parsed.len(), 2);
     }
 }
