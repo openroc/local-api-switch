@@ -7,9 +7,9 @@
 //! * a minimized window is still visible for Win32, but `SW_SHOW` does not
 //!   restore it. This window has no task bar button, so a minimized window
 //!   would be a window that the user can neither see nor get rid of;
-//! * hiding a window and showing it again must go through the same window
-//!   handle every time, otherwise the tray button opens a window that the
-//!   close button does not hide again.
+//! * a minimized window gets no `WM_PAINT` from Windows, so the egui loop
+//!   sleeps while the window is minimized. The tray therefore brings the
+//!   window back through these helpers instead of waiting for a frame.
 //!
 //! The helpers below therefore talk to Win32 directly, and only for the two
 //! moments that matter: showing the window again and hiding it. The window is
@@ -64,8 +64,9 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
-        WNDENUMPROC,
+        IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        HWND_TOP, SC_RESTORE, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, WM_SYSCOMMAND, WNDENUMPROC,
     };
 
     /// The class name that `winit` gives to an ordinary window.
@@ -138,17 +139,32 @@ mod imp {
     }
 
     /// Show the window and put it in front of the user.
+    ///
+    /// A minimized window is restored, a hidden one is shown as it is. The
+    /// window is restored with `WM_SYSCOMMAND`/`SC_RESTORE` as well, because
+    /// `winit` only learns that a window was restored from that message: a
+    /// plain `ShowWindow` leaves `winit` believing that the window is still
+    /// minimized, and the next style change puts it back into that state.
     pub fn show(title: &str) -> Option<HWND> {
         let hwnd = find(title)?;
         unsafe {
-            // `SW_SHOW` leaves a minimized window minimized, so a minimized
-            // window has to be restored explicitly.
-            let command = if IsIconic(hwnd) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            };
-            ShowWindow(hwnd, command);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+                PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            } else if IsWindowVisible(hwnd) == 0 {
+                // A hidden window is shown without `ShowWindow`: the first
+                // `ShowWindow` call of a thread ignores its parameter and uses
+                // the start-up information of the process instead.
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+            }
             SetForegroundWindow(hwnd);
         }
         Some(hwnd)

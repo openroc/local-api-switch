@@ -4,6 +4,7 @@ use crate::proxy::ProxyState;
 use anyhow::Result;
 use eframe::egui;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc::{channel, Receiver}, Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -228,6 +229,14 @@ struct TrayApp {
     /// the end of the current frame, and `SW_SHOW` does not undo a minimized
     /// window.
     pending_restore: bool,
+    /// Set by the tray thread when it brought the window back on its own.
+    ///
+    /// A minimized window gets no `WM_PAINT` from Windows, so the egui loop
+    /// can be asleep exactly when the user asks for the window. The tray
+    /// thread therefore shows the window itself and raises this flag, so the
+    /// egui loop knows that the window is on screen and does not hide it
+    /// again.
+    open_requested: Arc<AtomicBool>,
 }
 
 pub fn run(
@@ -237,11 +246,19 @@ pub fn run(
 ) -> Result<()> {
     let (tx, rx) = channel::<UiEvent>();
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    let open_requested = Arc::new(AtomicBool::new(false));
 
     {
         let tx = tx.clone();
         let slot = ctx_slot.clone();
+        let open_requested = open_requested.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |ev| {
+            // "Settings..." has to bring the window back on its own: a
+            // minimized window gets no `WM_PAINT` from Windows, so the egui
+            // loop can be asleep at this very moment.
+            if parse_menu_action(&ev.id.0) == Some(MenuAction::OpenSettings) {
+                show_window_now(&open_requested);
+            }
             let _ = tx.send(UiEvent::Menu(ev.id.0.clone()));
             wake(&slot);
         })));
@@ -249,9 +266,11 @@ pub fn run(
     {
         let tx = tx.clone();
         let slot = ctx_slot.clone();
+        let open_requested = open_requested.clone();
         TrayIconEvent::set_event_handler(Some(move |ev| {
             if let TrayIconEvent::Click { button, button_state, .. } = ev {
                 if button == MouseButton::Left && button_state == MouseButtonState::Down {
+                    show_window_now(&open_requested);
                     let _ = tx.send(UiEvent::TrayClick);
                 }
             }
@@ -297,6 +316,7 @@ pub fn run(
         quitting: false,
         window_shown: false,
         pending_restore: false,
+        open_requested,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -345,6 +365,28 @@ fn wake(slot: &Arc<Mutex<Option<egui::Context>>>) {
         if let Some(ctx) = guard.as_ref() {
             ctx.request_repaint();
         }
+    }
+}
+
+/// Bring the settings window back, from the tray thread.
+///
+/// A minimized window gets no `WM_PAINT` from Windows, so the egui loop may
+/// be asleep when the user asks for the window: the tray thread therefore
+/// shows the window itself instead of waiting for the next frame. The flag
+/// tells the egui loop that the window is on screen, so it does not hide it
+/// again.
+fn show_window_now(open_requested: &AtomicBool) {
+    open_requested.store(true, Ordering::Release);
+    let title = window_title();
+    match crate::win::show(title) {
+        Some(hwnd) => crate::config::log_line(&crate::tf!(
+            "托盘：窗口已立即显示（hwnd=0x{hwnd:x}）",
+            "Tray: the window was shown right away (hwnd=0x{hwnd:x})"
+        )),
+        None => crate::config::log_line(crate::t!(
+            "托盘：没有找到设置窗口",
+            "Tray: the settings window was not found"
+        )),
     }
 }
 
@@ -590,6 +632,21 @@ impl TrayApp {
                 "The window was asked to show, but no window handle was found"
             )),
         }
+    }
+
+    /// Take over the "the tray brought the window back" signal.
+    ///
+    /// The tray thread shows the window itself, because a minimized window
+    /// gets no `WM_PAINT` from Windows and the egui loop can be asleep at
+    /// exactly the moment the user asks for the window. The egui loop has to
+    /// learn about it, otherwise it hides the window again in the same frame.
+    fn take_open_request(&mut self) -> bool {
+        if !self.open_requested.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        self.window_shown = true;
+        self.set_tooltip(self.tooltip_text());
+        true
     }
 
     /// Keep the settings window out of sight until the user asks for it.
@@ -946,6 +1003,9 @@ impl eframe::App for TrayApp {
         // frame is applied, so it belongs at the very top.
         self.restore_window();
         self.poll_events(ctx);
+        // The tray thread may have brought the window back while the egui loop
+        // was asleep. Remember that, so the window is not hidden again.
+        self.take_open_request();
         self.keep_hidden_until_opened(ctx);
         self.handle_close_request(ctx);
     }
@@ -1575,6 +1635,7 @@ mod tests {
             quitting: false,
             window_shown: true,
             pending_restore: false,
+            open_requested: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1994,6 +2055,42 @@ mod tests {
         assert!(
             commands.contains(&egui::ViewportCommand::Visible(false)),
             "the window must be hidden: {commands:?}"
+        );
+    }
+
+    /// The window the tray brought back must stay on screen.
+    ///
+    /// Bug report: "after clicking the minimize button the window is gone, and
+    /// the settings entry of the tray menu does not bring it back". The tray
+    /// thread shows the window on its own, so the egui loop must not hide it
+    /// again in the very same frame.
+    #[test]
+    fn the_window_the_tray_brought_back_is_not_hidden_again() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+
+        // The window sits in the tray and the tray thread brings it back.
+        app.window_shown = false;
+        app.open_requested.store(true, Ordering::Release);
+
+        assert!(
+            app.take_open_request(),
+            "the signal of the tray thread must be taken over"
+        );
+        assert!(
+            app.window_shown,
+            "the window that the tray showed counts as shown"
+        );
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.keep_hidden_until_opened(ui.ctx());
+        });
+        output.textures_delta.clear();
+
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            !commands.contains(&egui::ViewportCommand::Visible(false)),
+            "the window must not be hidden again right after the tray showed it: {commands:?}"
         );
     }
 
