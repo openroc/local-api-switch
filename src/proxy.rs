@@ -1,5 +1,5 @@
 use crate::config::{Config, Upstream};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
@@ -76,28 +76,46 @@ impl ProxyState {
 pub async fn serve(state: Arc<ProxyState>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let mut version_rx = state.version_tx.subscribe();
     let mut listener: Option<Arc<TcpListener>> = None;
-    let mut bound_addr: Option<SocketAddr> = None;
+    // The address the listener is currently bound to, as text, so a hostname
+    // can be compared as well as an IP.
+    let mut bound_key: Option<String> = None;
+    let mut bound_socket: Option<SocketAddr> = None;
 
     loop {
         if *shutdown.borrow() {
             break;
         }
-        // The proxy is intentionally loopback-only: it injects upstream keys
-        // without asking the caller for a credential.
-        let port = state.config.read().port;
-        let addr: SocketAddr = format!("127.0.0.1:{port}")
-            .parse()
-            .with_context(|| crate::tf!("无效监听端口 {port}", "Invalid listen port {port}"))?;
+        // The address and the port come from the configuration, so the user can
+        // move the listener in the settings window. The default keeps the proxy
+        // on the loopback interface: it injects upstream keys without asking
+        // the caller for a credential.
+        let (host, port) = {
+            let cfg = state.config.read();
+            (cfg.bind_address(), cfg.port)
+        };
+        let addr = format!("{host}:{port}");
 
-        if bound_addr != Some(addr) {
-            match TcpListener::bind(addr).await {
+        if bound_key.as_deref() != Some(addr.as_str()) {
+            match TcpListener::bind(addr.as_str()).await {
                 Ok(l) => {
+                    let local = l
+                        .local_addr()
+                        .ok()
+                        .or_else(|| addr.parse::<SocketAddr>().ok())
+                        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], port)));
                     crate::config::log_line(&crate::tf!("[local-api-switch] 监听 http://{addr}", "[local-api-switch] listening on http://{addr}"));
+                    if !is_loopback(&host) {
+                        crate::config::log_line(&crate::tf!(
+                            "[local-api-switch] 警告：监听地址 {host} 不是回环地址，同一网络内的其他机器也能访问到会注入鉴权头的转发层",
+                            "[local-api-switch] Warning: the listen address {host} is not a loopback address, so other machines on the same network can reach the forwarder that injects the API key"
+                        ));
+                    }
                     listener = Some(Arc::new(l));
-                    bound_addr = Some(addr);
+                    bound_key = Some(addr.clone());
+                    bound_socket = Some(local);
                     {
                         let mut st = state.status.write();
-                        st.bound = Some(addr);
+                        st.bound = Some(local);
                         st.error = None;
                     }
                 }
@@ -106,11 +124,11 @@ pub async fn serve(state: Arc<ProxyState>, mut shutdown: watch::Receiver<bool>) 
                     crate::config::log_line(&format!("[local-api-switch] {msg}"));
                     {
                         let mut st = state.status.write();
-                        st.bound = None;
+                        // The previous listener keeps serving until the new one
+                        // binds, so a busy port does not take the proxy down.
+                        st.bound = bound_socket;
                         st.error = Some(msg);
                     }
-                    listener = None;
-                    bound_addr = None;
                     // Retry later: the user may free the port or change it in the GUI.
                     tokio::select! {
                         _ = shutdown.changed() => break,
@@ -179,6 +197,22 @@ fn log_request(state: &ProxyState, line: &str) {
     }
 }
 
+/// Is the listen address a loopback address?
+///
+/// Anything else exposes the forwarder (and the API keys it injects) to the
+/// network, so the user gets a warning in the log.
+pub fn is_loopback(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h == "localhost" {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
 /// Headers that must not be forwarded between the two hops.
 const HOP_BY_HOP: &[&str] = &[
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -203,8 +237,14 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
     let method = req.method().clone();
 
     if path == "/health" || path == "/_health" {
-        let active = state.config.read().active().map(|u| u.name.clone()).unwrap_or_default();
-        let payload = serde_json::json!({ "status": "ok", "active": active });
+        let (active, listen) = {
+            let cfg = state.config.read();
+            (
+                cfg.active().map(|u| u.name.clone()).unwrap_or_default(),
+                cfg.listen_addr(),
+            )
+        };
+        let payload = serde_json::json!({ "status": "ok", "active": active, "listen": listen });
         let bytes = Bytes::from(payload.to_string());
         return Response::builder()
             .status(StatusCode::OK)
@@ -535,4 +575,67 @@ fn streaming_frames(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only loopback addresses may be used without a warning.
+    #[test]
+    fn detects_loopback_addresses() {
+        assert!(is_loopback("127.0.0.1"));
+        assert!(is_loopback("127.0.0.53"));
+        assert!(is_loopback("localhost"));
+        assert!(is_loopback("LOCALHOST"));
+        assert!(is_loopback("::1"));
+        assert!(is_loopback("[::1]"));
+        assert!(!is_loopback("0.0.0.0"));
+        assert!(!is_loopback("192.168.3.14"));
+        assert!(!is_loopback("example.local"));
+    }
+
+    /// Changing the port in the configuration must move the listener.
+    #[tokio::test]
+    async fn rebinds_when_the_listen_address_changes() {
+        let mut cfg = crate::config::Config::default();
+        cfg.port = 18771;
+        cfg.bind = "127.0.0.1".into();
+        cfg.upstreams.clear();
+        let state = ProxyState::new(cfg).expect("proxy state");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(serve(state.clone(), shutdown_rx));
+
+        for _ in 0..60 {
+            if state.status.read().bound.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            state.status.read().bound.map(|a| a.port()),
+            Some(18771),
+            "the proxy must listen on the configured port"
+        );
+
+        {
+            let mut guard = state.config.write();
+            guard.port = 18772;
+        }
+        state.bump_version();
+        for _ in 0..60 {
+            if state.status.read().bound.map(|a| a.port()) == Some(18772) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            state.status.read().bound.map(|a| a.port()),
+            Some(18772),
+            "the proxy must move to the new port"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
 }

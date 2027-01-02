@@ -182,6 +182,8 @@ struct TrayApp {
     draft: Vec<Upstream>,
     draft_active_id: String,
     draft_port: u16,
+    /// Editable listen address of the local forwarder.
+    draft_bind: String,
     draft_autostart: bool,
     headers_text: String,
     models_text: String,
@@ -227,7 +229,7 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_icon(icon)
-        .with_tooltip(format!("local-api-switch · 127.0.0.1:{}", cfg.port))
+        .with_tooltip(format!("local-api-switch · {}", cfg.listen_addr()))
         .with_menu_on_left_click(false)
         .build()?;
 
@@ -237,6 +239,7 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
         draft: cfg.upstreams.clone(),
         draft_active_id: cfg.active_id.clone(),
         draft_port: cfg.port,
+        draft_bind: cfg.bind.clone(),
         draft_autostart: cfg.auto_start,
         selected: 0,
         state,
@@ -400,6 +403,7 @@ impl TrayApp {
         self.draft_active_id = cfg.active_id.clone();
         self.draft = cfg.upstreams.clone();
         self.draft_port = cfg.port;
+        self.draft_bind = cfg.bind.clone();
         self.draft_autostart = cfg.auto_start;
         if self.selected >= self.draft.len() {
             self.selected = self.draft.len().saturating_sub(1);
@@ -432,11 +436,11 @@ impl TrayApp {
             .status
             .read()
             .bound
-            .map(|a| a.port().to_string())
-            .unwrap_or_else(|| cfg.port.to_string());
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| cfg.listen_addr());
         if let Some(tray) = &self.tray {
             let _ = tray.set_menu(Some(Box::new(menu.clone())));
-            let _ = tray.set_tooltip(Some(format!("local-api-switch · 127.0.0.1:{bound}")));
+            let _ = tray.set_tooltip(Some(format!("local-api-switch · {bound}")));
         }
         self.menu = Some(menu);
     }
@@ -500,9 +504,18 @@ impl TrayApp {
     /// saved but a side task (boot autostart) failed.
     fn try_save_draft(&mut self) -> Result<Option<String>> {
         self.save_editor();
+        // The listen address is validated before anything is written, so a
+        // typo cannot break the listener.
+        let bind = match crate::config::validate_bind(&self.draft_bind) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.notice = None;
+                return Err(anyhow::anyhow!(msg));
+            }
+        };
         let mut cfg = Config {
             port: self.draft_port,
-            bind: self.state.config.read().bind.clone(),
+            bind: bind.clone(),
             upstreams: self.draft.clone(),
             active_id: self.draft_active_id.clone(),
             auto_start: self.draft_autostart,
@@ -525,6 +538,7 @@ impl TrayApp {
         *self.state.config.write() = cfg.clone();
         self.draft = cfg.upstreams.clone();
         self.draft_active_id = cfg.active_id.clone();
+        self.draft_bind = cfg.bind.clone();
         self.draft_autostart = cfg.auto_start;
         // The listener may have to move to another port.
         self.state.bump_version();
@@ -702,8 +716,8 @@ impl eframe::App for TrayApp {
         self.handle_close_request(ui.ctx());
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading(crate::t!(
-                "API 转发层 · 本地 127.0.0.1 代理",
-                "API Forwarder - local 127.0.0.1 proxy"
+                "API 转发层 · 本地代理",
+                "API Forwarder - local proxy"
             ));
             ui.small(crate::t!(
                 "APP 只需指向本地端口，托盘切换后面实际使用的上游；在途请求不会被切换打断。",
@@ -732,7 +746,7 @@ impl eframe::App for TrayApp {
                 (st.bound.map(|a| a.to_string()), st.error.clone())
             };
             ui.horizontal(|ui| {
-                ui.label(crate::t!("监听地址", "Listen address"));
+                ui.label(crate::t!("监听状态", "Listening status"));
                 match &bound {
                     Some(addr) => {
                         ui.label(egui::RichText::new(addr.clone()).strong().color(egui::Color32::from_rgb(40, 170, 90)));
@@ -754,8 +768,30 @@ impl eframe::App for TrayApp {
             });
 
             ui.horizontal(|ui| {
+                ui.label(crate::t!("监听地址", "Listen address"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft_bind)
+                        .desired_width(150.0)
+                        .hint_text(crate::config::DEFAULT_BIND),
+                );
+                ui.label(crate::t!(
+                    "默认 127.0.0.1，仅本机可访问",
+                    "Default 127.0.0.1, reachable from this machine only"
+                ));
                 ui.label(crate::t!("监听端口", "Listen port"));
                 ui.add(egui::DragValue::new(&mut self.draft_port).range(1..=65535));
+            });
+            if !crate::proxy::is_loopback(&self.draft_bind) && !self.draft_bind.trim().is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 140, 30),
+                    crate::t!(
+                        "注意：监听地址不是回环地址，同一网络内的其他机器也能访问到本转发层（它会自动注入上游 API Key）",
+                        "Note: the listen address is not a loopback address, so other machines on the same network can reach this forwarder (it injects the upstream API key)"
+                    ),
+                );
+            }
+
+            ui.horizontal(|ui| {
                 ui.label(crate::t!("当前上游", "Active upstream"));
                 let active_name = self.draft.iter()
                     .find(|u| u.id == self.draft_active_id)

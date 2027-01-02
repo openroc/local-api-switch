@@ -6,6 +6,11 @@ use std::path::PathBuf;
 
 pub const APP_NAME: &str = "local-api-switch";
 
+/// Default listen port of the local forwarder.
+pub const DEFAULT_PORT: u16 = 6688;
+/// Default listen address: loopback only, so the injected API keys stay local.
+pub const DEFAULT_BIND: &str = "127.0.0.1";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Upstream {
     pub id: String,
@@ -152,10 +157,10 @@ pub struct Config {
 }
 
 fn default_port() -> u16 {
-    6688
+    DEFAULT_PORT
 }
 fn default_bind() -> String {
-    "127.0.0.1".into()
+    DEFAULT_BIND.into()
 }
 fn default_true() -> bool {
     true
@@ -250,10 +255,10 @@ impl Config {
                     Some(warnings.join("\n"))
                 };
                 append_startup_log(&crate::tf!(
-                    "配置已载入：{} 个上游，端口 {}，当前上游 {:?}，界面语言 {}",
-                    "Config loaded: {} upstreams, port {}, active upstream {:?}, UI language {}",
+                    "配置已载入：{} 个上游，监听 {}，当前上游 {:?}，界面语言 {}",
+                    "Config loaded: {} upstreams, listening on {}, active upstream {:?}, UI language {}",
                     cfg.upstreams.len(),
-                    cfg.port,
+                    cfg.listen_addr(),
                     cfg.active_id,
                     crate::i18n::lang().code()
                 ));
@@ -312,6 +317,53 @@ impl Config {
     pub fn active(&self) -> Option<&Upstream> {
         self.upstreams.iter().find(|u| u.id == self.active_id)
     }
+
+    /// The address the listener binds to. An empty value falls back to the
+    /// default (loopback only).
+    pub fn bind_address(&self) -> String {
+        let b = self.bind.trim();
+        if b.is_empty() {
+            default_bind()
+        } else {
+            b.to_string()
+        }
+    }
+
+    /// The socket address of the listener, e.g. `127.0.0.1:6688`.
+    ///
+    /// IPv6 literals are bracketed so the result can be parsed as a socket
+    /// address.
+    pub fn listen_addr(&self) -> String {
+        let host = self.bind_address();
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+/// Check a listen address and return the normalized form.
+///
+/// An empty address is accepted and means "use the default".
+pub fn validate_bind(bind: &str) -> std::result::Result<String, String> {
+    let b = bind.trim();
+    if b.is_empty() {
+        return Ok(default_bind());
+    }
+    if b.chars().any(|c| c.is_whitespace()) {
+        return Err(crate::tf!(
+            "监听地址不能包含空格: {b}",
+            "The listen address must not contain spaces: {b}"
+        ));
+    }
+    if b.contains('/') || b.contains("://") {
+        return Err(crate::tf!(
+            "监听地址只是主机名或 IP，不要带协议或路径: {b}",
+            "The listen address is a host name or IP only, without a scheme or a path: {b}"
+        ));
+    }
+    Ok(b.to_string())
 }
 
 #[cfg(test)]
@@ -421,6 +473,36 @@ base_url = "http://127.0.0.1:18681/v1"
         let text = toml::to_string_pretty(&array).expect("serialize");
         let again: Config = toml::from_str(&text).expect("saved config must parse");
         assert_eq!(again.upstreams[1].model_map["alias-model"], "real-b");
+    }
+
+    /// The listen address and port must end up in a usable socket address, and
+    /// an empty address must fall back to the loopback default.
+    #[test]
+    fn builds_the_listen_address() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.bind_address(), "127.0.0.1");
+        assert_eq!(cfg.listen_addr(), "127.0.0.1:6688");
+
+        cfg.bind = "0.0.0.0".into();
+        cfg.port = 7000;
+        assert_eq!(cfg.listen_addr(), "0.0.0.0:7000");
+
+        // An IPv6 literal has to be bracketed.
+        cfg.bind = "::1".into();
+        assert_eq!(cfg.listen_addr(), "[::1]:7000");
+
+        // An empty address means "use the default".
+        cfg.bind = "  ".into();
+        assert_eq!(cfg.bind_address(), "127.0.0.1");
+    }
+
+    #[test]
+    fn validates_the_listen_address() {
+        assert_eq!(validate_bind("").unwrap(), "127.0.0.1");
+        assert_eq!(validate_bind(" 0.0.0.0 ").unwrap(), "0.0.0.0");
+        assert!(validate_bind("127.0.0.1 6688").is_err());
+        assert!(validate_bind("http://127.0.0.1").is_err());
+        assert!(validate_bind("127.0.0.1/v1").is_err());
     }
 }
 
