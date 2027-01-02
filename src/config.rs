@@ -504,6 +504,23 @@ base_url = "http://127.0.0.1:18681/v1"
         assert!(validate_bind("http://127.0.0.1").is_err());
         assert!(validate_bind("127.0.0.1/v1").is_err());
     }
+
+    /// An API key typed into the GUI must survive the trip to the disk and
+    /// back: it is encrypted with DPAPI on the way out and decrypted on the
+    /// way in. A key that cannot be read again would look like an empty
+    /// field in the editor.
+    #[test]
+    fn encrypts_and_decrypts_api_keys() {
+        let enc = encrypt_secret("sk-test-123").expect("the key must be encryptable");
+        assert!(enc.starts_with("enc:"), "unexpected format: {enc}");
+        assert!(!enc.contains("sk-test-123"), "the key must not be stored in clear text");
+        assert_eq!(
+            decrypt_if_enc(&enc).expect("the key must be decryptable"),
+            "sk-test-123"
+        );
+        // A plain value is passed through unchanged.
+        assert_eq!(decrypt_if_enc("sk-plain").unwrap(), "sk-plain");
+    }
 }
 
 /// Read only the interface language from the config file.

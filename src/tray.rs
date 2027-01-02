@@ -187,6 +187,9 @@ struct TrayApp {
     draft_autostart: bool,
     headers_text: String,
     models_text: String,
+    /// Whether the API key is shown in clear text. Masked input is easy to
+    /// mistake for a field that refuses input, so the mask can be lifted.
+    show_key: bool,
     preset_idx: usize,
     /// Set once the user asked for a real shutdown; the window close request
     /// is then honoured instead of being turned into "hide to tray".
@@ -251,13 +254,14 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
         notice: None,
         headers_text,
         models_text,
+        show_key: false,
         preset_idx: 0,
         quitting: false,
         window_shown: false,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([860.0, 620.0])
+        .with_inner_size([980.0, 720.0])
         .with_title(window_title())
         .with_visible(false)
         .with_taskbar(false);
@@ -533,6 +537,26 @@ impl TrayApp {
         }
     }
 
+    /// Build the configuration that the editor produces.
+    ///
+    /// The edited upstream (its base URL and API key) must end up here
+    /// unchanged, otherwise the GUI would silently drop what was typed.
+    fn draft_config(&self, bind: String) -> Config {
+        let mut cfg = Config {
+            port: self.draft_port,
+            bind,
+            upstreams: self.draft.clone(),
+            active_id: self.draft_active_id.clone(),
+            auto_start: self.draft_autostart,
+            log_requests: self.state.config.read().log_requests,
+            language: self.state.config.read().language.clone(),
+        };
+        if cfg.active_id.is_empty() || !cfg.upstreams.iter().any(|u| u.id == cfg.active_id) {
+            cfg.active_id = cfg.upstreams.first().map(|u| u.id.clone()).unwrap_or_default();
+        }
+        cfg
+    }
+
     /// Persist the draft. Returns `Ok(Some(warning))` when the configuration was
     /// saved but a side task (boot autostart) failed.
     fn try_save_draft(&mut self) -> Result<Option<String>> {
@@ -546,18 +570,7 @@ impl TrayApp {
                 return Err(anyhow::anyhow!(msg));
             }
         };
-        let mut cfg = Config {
-            port: self.draft_port,
-            bind: bind.clone(),
-            upstreams: self.draft.clone(),
-            active_id: self.draft_active_id.clone(),
-            auto_start: self.draft_autostart,
-            log_requests: self.state.config.read().log_requests,
-            language: self.state.config.read().language.clone(),
-        };
-        if cfg.active_id.is_empty() || !cfg.upstreams.iter().any(|u| u.id == cfg.active_id) {
-            cfg.active_id = cfg.upstreams.first().map(|u| u.id.clone()).unwrap_or_default();
-        }
+        let mut cfg = self.draft_config(bind.clone());
         // A failing autostart toggle must not block the upstream configuration.
         let mut warning = None;
         if let Err(e) = set_auto_start(cfg.auto_start) {
@@ -746,224 +759,475 @@ impl eframe::App for TrayApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw_ui(ui);
+    }
+}
+
+impl TrayApp {
+    /// The settings window.
+    ///
+    /// Everything is drawn inside one scrollable area: a field that does not
+    /// fit must stay reachable by scrolling instead of being clipped away.
+    fn draw_ui(&mut self, ui: &mut egui::Ui) {
         self.handle_close_request(ui.ctx());
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading(crate::t!(
-                "API 转发层 · 本地代理",
-                "API Forwarder - local proxy"
-            ));
-            ui.small(crate::t!(
-                "APP 只需指向本地端口，托盘切换后面实际使用的上游；在途请求不会被切换打断。",
-                "Point your app at the local port; the tray switches which upstream is actually used. In-flight requests are never interrupted."
-            ));
-            ui.separator();
-
-            // Language picker: switching takes effect immediately.
-            let mut lang_click: Option<Lang> = None;
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("界面语言", "Interface language"));
-                if ui.button(Lang::Zh.self_name()).clicked() {
-                    lang_click = Some(Lang::Zh);
-                }
-                if ui.button(Lang::En.self_name()).clicked() {
-                    lang_click = Some(Lang::En);
-                }
-            });
-            if let Some(lang) = lang_click {
-                self.apply_language(lang);
-            }
-            ui.separator();
-
-            let (bound, proxy_error) = {
-                let st = self.state.status.read();
-                (st.bound.map(|a| a.to_string()), st.error.clone())
-            };
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("监听状态", "Listening status"));
-                match &bound {
-                    Some(addr) => {
-                        ui.label(egui::RichText::new(addr.clone()).strong().color(egui::Color32::from_rgb(40, 170, 90)));
-                    }
-                    None => {
-                        ui.label(
-                            egui::RichText::new(crate::t!(
-                                "未监听（端口被占用？）",
-                                "Not listening (port in use?)"
-                            ))
-                            .strong()
-                            .color(egui::Color32::RED),
-                        );
-                    }
-                }
-                if let Some(e) = &proxy_error {
-                    ui.colored_label(egui::Color32::RED, e);
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("监听地址", "Listen address"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft_bind)
-                        .desired_width(150.0)
-                        .hint_text(crate::config::DEFAULT_BIND),
-                );
-                ui.label(crate::t!(
-                    "默认 127.0.0.1，仅本机可访问",
-                    "Default 127.0.0.1, reachable from this machine only"
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading(crate::t!(
+                    "API 转发层 · 本地代理",
+                    "API Forwarder - local proxy"
                 ));
-                ui.label(crate::t!("监听端口", "Listen port"));
-                ui.add(egui::DragValue::new(&mut self.draft_port).range(1..=65535));
-            });
-            if !crate::proxy::is_loopback(&self.draft_bind) && !self.draft_bind.trim().is_empty() {
-                ui.colored_label(
-                    egui::Color32::from_rgb(220, 140, 30),
-                    crate::t!(
-                        "注意：监听地址不是回环地址，同一网络内的其他机器也能访问到本转发层（它会自动注入上游 API Key）",
-                        "Note: the listen address is not a loopback address, so other machines on the same network can reach this forwarder (it injects the upstream API key)"
-                    ),
-                );
-            }
-
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("当前上游", "Active upstream"));
-                let active_name = self.draft.iter()
-                    .find(|u| u.id == self.draft_active_id)
-                    .map(|u| u.name.clone()).unwrap_or_else(|| crate::t!("(未选择)", "(none)").into());
-                ui.label(egui::RichText::new(active_name).strong().color(egui::Color32::from_rgb(60, 140, 240)));
-                ui.checkbox(&mut self.draft_autostart, crate::t!("开机自启", "Start at login"));
-                if ui.button(crate::t!("保存全部", "Save all")).clicked() { self.save_draft(); }
-            });
-            if let Some(err) = &self.error { ui.colored_label(egui::Color32::RED, err); }
-            if let Some(ok) = &self.notice { ui.colored_label(egui::Color32::from_rgb(40, 170, 90), ok); }
-            ui.separator();
-
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(210.0);
-                    ui.label(crate::t!("上游列表", "Upstreams"));
-                    let preset_label = preset_name(self.preset_idx, crate::i18n::lang());
-                    ui.horizontal(|ui| {
-                        if ui.button(crate::t!("＋ 新增", "+ Add")).clicked() {
-                            self.save_editor();
-                            let (zh_name, en_name, url, header, prefix) = PRESETS[self.preset_idx];
-                            let name = match crate::i18n::lang() {
-                                Lang::Zh => zh_name,
-                                Lang::En => en_name,
-                            };
-                            let mut up = Upstream::new(name, url);
-                            up.auth_header = header.into();
-                            up.auth_prefix = prefix.into();
-                            self.draft.push(up);
-                            self.selected = self.draft.len() - 1;
-                            self.load_editor();
-                            self.notice = None;
-                        }
-                        ui.add(egui::DragValue::new(&mut self.preset_idx).range(0..=PRESETS.len() - 1));
-                        ui.small(crate::t!("模板", "Template"));
-                    });
-                    ui.small(preset_label);
-                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                        for i in 0..self.draft.len() {
-                            let u = &self.draft[i];
-                            let is_active = u.id == self.draft_active_id;
-                            let label = format!("{}{}", if is_active { "● " } else { "   " }, u.name);
-                            if ui.selectable_label(self.selected == i, label).clicked() {
-                                self.save_editor();
-                                self.selected = i;
-                                self.load_editor();
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button(crate::t!("上移", "Move up")).clicked() && self.selected > 0 {
-                            self.save_editor();
-                            self.draft.swap(self.selected, self.selected - 1);
-                            self.selected -= 1;
-                        }
-                        if ui.button(crate::t!("下移", "Move down")).clicked() && self.selected + 1 < self.draft.len() {
-                            self.save_editor();
-                            self.draft.swap(self.selected, self.selected + 1);
-                            self.selected += 1;
-                        }
-                        if ui.button(crate::t!("删除", "Delete")).clicked() && !self.draft.is_empty() {
-                            self.draft.remove(self.selected);
-                            if self.selected >= self.draft.len() {
-                                self.selected = self.draft.len().saturating_sub(1);
-                            }
-                            if !self.draft.iter().any(|u| u.id == self.draft_active_id) {
-                                self.draft_active_id = self.draft.first().map(|u| u.id.clone()).unwrap_or_default();
-                            }
-                            self.load_editor();
-                        }
-                    });
-                    if ui.button(crate::t!("设为此上游", "Use as active")).clicked() {
-                        let new_id = self.draft.get(self.selected).map(|u| u.id.clone());
-                        if let Some(id) = new_id {
-                            match self.try_save_draft() {
-                                Ok(warning) => {
-                                    self.error = warning;
-                                    self.switch_to(&id);
-                                }
-                                Err(e) => { self.error = Some(format!("{e:#}")); }
-                            }
-                        }
-                    }
-                });
+                ui.small(crate::t!(
+                    "APP 只需指向本地端口，托盘切换后面实际使用的上游；在途请求不会被切换打断。",
+                    "Point your app at the local port; the tray switches which upstream is actually used. In-flight requests are never interrupted."
+                ));
                 ui.separator();
 
-                if let Some(u) = self.draft.get_mut(self.selected) {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(crate::t!("编辑上游", "Edit upstream")).strong());
-                        ui.horizontal(|ui| {
-                            ui.label(crate::t!("名称", "Name"));
-                            ui.text_edit_singleline(&mut u.name);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Base URL");
-                            ui.text_edit_singleline(&mut u.base_url);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("API Key");
-                            ui.add(egui::TextEdit::singleline(&mut u.api_key).password(true).desired_width(320.0));
-                            ui.small(crate::t!(
-                                "保存时本机 DPAPI 加密落盘",
-                                "Encrypted with DPAPI on this machine when saved"
-                            ));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(crate::t!("鉴权头", "Auth header"));
-                            ui.text_edit_singleline(&mut u.auth_header);
-                            ui.label(crate::t!("前缀", "Prefix"));
-                            ui.text_edit_singleline(&mut u.auth_prefix);
-                            ui.label(crate::t!("超时(s)", "Timeout (s)"));
-                            ui.add(egui::DragValue::new(&mut u.timeout_secs).range(0..=3600));
-                        });
-                        ui.label(crate::t!(
-                            "额外请求头（每行 Key=Value，可选）",
-                            "Extra request headers (one Key=Value per line, optional)"
-                        ));
-                        ui.add(egui::TextEdit::multiline(&mut self.headers_text).desired_rows(3).desired_width(f32::INFINITY));
-                        ui.label(crate::t!(
-                            "模型别名（每行 统一名=上游真实名，可选；响应 model 会反向改回）",
-                            "Model aliases (one alias=real-name per line, optional; the response model is rewritten back)"
-                        ));
-                        ui.add(egui::TextEdit::multiline(&mut self.models_text).desired_rows(3).desired_width(f32::INFINITY));
-                        ui.small(format!("本地调用示例: curl http://127.0.0.1:{}/v1/chat/completions -d '{{\"model\":\"...\",\"messages\":[]}}'", self.draft_port));
-                    });
-                } else {
-                    ui.label(crate::t!(
-                        "暂无上游，点击「＋ 新增」添加一个。",
-                        "No upstream yet - click \"+ Add\" to create one."
-                    ));
+                // Language picker: switching takes effect immediately.
+                let mut lang_click: Option<Lang> = None;
+                ui.horizontal(|ui| {
+                    ui.label(crate::t!("界面语言", "Interface language"));
+                    if ui.button(Lang::Zh.self_name()).clicked() {
+                        lang_click = Some(Lang::Zh);
+                    }
+                    if ui.button(Lang::En.self_name()).clicked() {
+                        lang_click = Some(Lang::En);
+                    }
+                });
+                if let Some(lang) = lang_click {
+                    self.apply_language(lang);
                 }
+                ui.separator();
+
+                let (bound, proxy_error) = {
+                    let st = self.state.status.read();
+                    (st.bound.map(|a| a.to_string()), st.error.clone())
+                };
+                ui.horizontal(|ui| {
+                    ui.label(crate::t!("监听状态", "Listening status"));
+                    match &bound {
+                        Some(addr) => {
+                            ui.label(egui::RichText::new(addr.clone()).strong().color(egui::Color32::from_rgb(40, 170, 90)));
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(crate::t!(
+                                    "未监听（端口被占用？）",
+                                    "Not listening (port in use?)"
+                                ))
+                                .strong()
+                                .color(egui::Color32::RED),
+                            );
+                        }
+                    }
+                    if let Some(e) = &proxy_error {
+                        ui.colored_label(egui::Color32::RED, e);
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(crate::t!("监听地址", "Listen address"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft_bind)
+                            .desired_width(150.0)
+                            .hint_text(crate::config::DEFAULT_BIND),
+                    );
+                    ui.label(crate::t!(
+                        "默认 127.0.0.1，仅本机可访问",
+                        "Default 127.0.0.1, reachable from this machine only"
+                    ));
+                    ui.label(crate::t!("监听端口", "Listen port"));
+                    ui.add(egui::DragValue::new(&mut self.draft_port).range(1..=65535));
+                });
+                if !crate::proxy::is_loopback(&self.draft_bind) && !self.draft_bind.trim().is_empty() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 140, 30),
+                        crate::t!(
+                            "注意：监听地址不是回环地址，同一网络内的其他机器也能访问到本转发层（它会自动注入上游 API Key）",
+                            "Note: the listen address is not a loopback address, so other machines on the same network can reach this forwarder (it injects the upstream API key)"
+                        ),
+                    );
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(crate::t!("当前上游", "Active upstream"));
+                    let active_name = self.draft.iter()
+                        .find(|u| u.id == self.draft_active_id)
+                        .map(|u| u.name.clone()).unwrap_or_else(|| crate::t!("(未选择)", "(none)").into());
+                    ui.label(egui::RichText::new(active_name).strong().color(egui::Color32::from_rgb(60, 140, 240)));
+                    ui.checkbox(&mut self.draft_autostart, crate::t!("开机自启", "Start at login"));
+                    if ui.button(crate::t!("保存全部", "Save all")).clicked() { self.save_draft(); }
+                });
+                if let Some(err) = &self.error { ui.colored_label(egui::Color32::RED, err); }
+                if let Some(ok) = &self.notice { ui.colored_label(egui::Color32::from_rgb(40, 170, 90), ok); }
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(210.0);
+                        ui.label(crate::t!("上游列表", "Upstreams"));
+                        let preset_label = preset_name(self.preset_idx, crate::i18n::lang());
+                        ui.horizontal(|ui| {
+                            if ui.button(crate::t!("＋ 新增", "+ Add")).clicked() {
+                                self.save_editor();
+                                let (zh_name, en_name, url, header, prefix) = PRESETS[self.preset_idx];
+                                let name = match crate::i18n::lang() {
+                                    Lang::Zh => zh_name,
+                                    Lang::En => en_name,
+                                };
+                                let mut up = Upstream::new(name, url);
+                                up.auth_header = header.into();
+                                up.auth_prefix = prefix.into();
+                                self.draft.push(up);
+                                self.selected = self.draft.len() - 1;
+                                self.load_editor();
+                                self.notice = None;
+                            }
+                            ui.add(egui::DragValue::new(&mut self.preset_idx).range(0..=PRESETS.len() - 1));
+                            ui.small(crate::t!("模板", "Template"));
+                        });
+                        ui.small(preset_label);
+                        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                            for i in 0..self.draft.len() {
+                                let u = &self.draft[i];
+                                let is_active = u.id == self.draft_active_id;
+                                let label = format!("{}{}", if is_active { "● " } else { "   " }, u.name);
+                                if ui.selectable_label(self.selected == i, label).clicked() {
+                                    self.save_editor();
+                                    self.selected = i;
+                                    self.load_editor();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(crate::t!("上移", "Move up")).clicked() && self.selected > 0 {
+                                self.save_editor();
+                                self.draft.swap(self.selected, self.selected - 1);
+                                self.selected -= 1;
+                            }
+                            if ui.button(crate::t!("下移", "Move down")).clicked() && self.selected + 1 < self.draft.len() {
+                                self.save_editor();
+                                self.draft.swap(self.selected, self.selected + 1);
+                                self.selected += 1;
+                            }
+                            if ui.button(crate::t!("删除", "Delete")).clicked() && !self.draft.is_empty() {
+                                self.draft.remove(self.selected);
+                                if self.selected >= self.draft.len() {
+                                    self.selected = self.draft.len().saturating_sub(1);
+                                }
+                                if !self.draft.iter().any(|u| u.id == self.draft_active_id) {
+                                    self.draft_active_id = self.draft.first().map(|u| u.id.clone()).unwrap_or_default();
+                                }
+                                self.load_editor();
+                            }
+                        });
+                        if ui.button(crate::t!("设为此上游", "Use as active")).clicked() {
+                            let new_id = self.draft.get(self.selected).map(|u| u.id.clone());
+                            if let Some(id) = new_id {
+                                match self.try_save_draft() {
+                                    Ok(warning) => {
+                                        self.error = warning;
+                                        self.switch_to(&id);
+                                    }
+                                    Err(e) => { self.error = Some(format!("{e:#}")); }
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+
+                    let mut save_clicked = false;
+                    if let Some(u) = self.draft.get_mut(self.selected) {
+                        editor_panel(
+                            ui,
+                            u,
+                            &mut self.headers_text,
+                            &mut self.models_text,
+                            &mut self.show_key,
+                            self.draft_port,
+                            &mut save_clicked,
+                        );
+                    } else {
+                        ui.label(crate::t!(
+                            "暂无上游，点击「＋ 新增」添加一个。",
+                            "No upstream yet - click \"+ Add\" to create one."
+                        ));
+                    }
+                    if save_clicked {
+                        self.save_draft();
+                    }
+                });
             });
         });
     }
 }
 
+/// The editor for a single upstream.
+///
+/// The fields are the only way to change an upstream, so they must be laid out
+/// as a column: a group frame inherits the layout of the row it sits in, and
+/// without the vertical wrapper the fields would be placed next to each other
+/// and run off the right edge of the window.
+fn editor_panel(
+    ui: &mut egui::Ui,
+    u: &mut Upstream,
+    headers_text: &mut String,
+    models_text: &mut String,
+    show_key: &mut bool,
+    port: u16,
+    save_clicked: &mut bool,
+) {
+    ui.vertical(|ui| {
+        egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::t!("编辑上游", "Edit upstream")).strong());
+                ui.label(
+                    egui::RichText::new(crate::t!(
+                        "改完点「保存此上游」即可生效",
+                        "Press \"Save this upstream\" to apply the changes"
+                    ))
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(crate::t!("名称", "Name"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut u.name)
+                        .id(egui::Id::unique("editor.name"))
+                        .desired_width(300.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Base URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut u.base_url)
+                        .id(egui::Id::unique("editor.base_url"))
+                        .desired_width(300.0)
+                        .hint_text("http://127.0.0.1:4000/v1"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("API Key");
+                ui.add(
+                    egui::TextEdit::singleline(&mut u.api_key)
+                        .id(egui::Id::unique("editor.api_key"))
+                        .password(!*show_key)
+                        .desired_width(300.0)
+                        .hint_text("sk-..."),
+                );
+                if ui
+                    .button(if *show_key {
+                        crate::t!("隐藏", "Hide")
+                    } else {
+                        crate::t!("显示", "Show")
+                    })
+                    .clicked()
+                {
+                    *show_key = !*show_key;
+                }
+                ui.small(crate::t!(
+                    "保存时本机 DPAPI 加密落盘",
+                    "Encrypted with DPAPI on this machine when saved"
+                ));
+            });
+            ui.horizontal(|ui| {
+                ui.label(crate::t!("鉴权头", "Auth header"));
+                ui.add(egui::TextEdit::singleline(&mut u.auth_header).desired_width(120.0));
+                ui.label(crate::t!("前缀", "Prefix"));
+                ui.add(egui::TextEdit::singleline(&mut u.auth_prefix).desired_width(100.0));
+                ui.label(crate::t!("超时(s)", "Timeout (s)"));
+                ui.add(egui::DragValue::new(&mut u.timeout_secs).range(0..=3600));
+            });
+            ui.label(crate::t!(
+                "额外请求头（每行 Key=Value，可选）",
+                "Extra request headers (one Key=Value per line, optional)"
+            ));
+            ui.add(
+                egui::TextEdit::multiline(headers_text)
+                    .id(egui::Id::unique("editor.headers"))
+                    .desired_rows(3)
+                    .desired_width(420.0),
+            );
+            ui.label(crate::t!(
+                "模型别名（每行 统一名=上游真实名，可选；响应 model 会反向改回）",
+                "Model aliases (one alias=real-name per line, optional; the response model is rewritten back)"
+            ));
+            ui.add(
+                egui::TextEdit::multiline(models_text)
+                    .id(egui::Id::unique("editor.models"))
+                    .desired_rows(3)
+                    .desired_width(420.0),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .button(egui::RichText::new(crate::t!("保存此上游", "Save this upstream")).strong())
+                    .clicked()
+                {
+                    *save_clicked = true;
+                }
+                ui.small(format!(
+                    "本地调用示例: curl http://127.0.0.1:{}/v1/chat/completions -d '{{\"model\":\"...\",\"messages\":[]}}'",
+                    port
+                ));
+            });
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settings window with one upstream, rendered without a window manager.
+    fn headless_app() -> TrayApp {
+        let mut up = Upstream::new("Test upstream", "http://127.0.0.1:4000/v1");
+        up.api_key = "sk-old".into();
+        let cfg = Config {
+            port: crate::config::DEFAULT_PORT,
+            bind: crate::config::DEFAULT_BIND.into(),
+            active_id: up.id.clone(),
+            upstreams: vec![up],
+            auto_start: false,
+            log_requests: false,
+            language: crate::i18n::Lang::Zh.code().to_string(),
+        };
+        let state = ProxyState::new(cfg).expect("the proxy state must be constructible");
+        let (_tx, rx) = channel::<UiEvent>();
+        let draft = state.config.read().upstreams.clone();
+        let draft_active_id = state.config.read().active_id.clone();
+        TrayApp {
+            state,
+            rx,
+            tray: None,
+            ctx: None,
+            menu: None,
+            error: None,
+            notice: None,
+            selected: 0,
+            draft,
+            draft_active_id,
+            draft_port: crate::config::DEFAULT_PORT,
+            draft_bind: crate::config::DEFAULT_BIND.into(),
+            draft_autostart: false,
+            headers_text: String::new(),
+            models_text: String::new(),
+            show_key: false,
+            preset_idx: 0,
+            quitting: false,
+            window_shown: true,
+        }
+    }
+
+    /// The upstream editor must be reachable and writable.
+    ///
+    /// Bug report: "cannot edit the upstream - change the URL or add an API
+    /// key". The settings window is rendered headlessly here: the fields must
+    /// be laid out inside the window, and typing into them must really change
+    /// the draft that gets written to disk.
+    #[test]
+    fn upstream_editor_is_visible_and_editable() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+
+        // The window must be large enough for the whole editor: at the old
+        // 860x620 size the fields were pushed out of view.
+        for size in [(980.0, 720.0), (860.0, 620.0)] {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(size.0, size.1));
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+
+            // 1) Layout: the fields exist and are inside the window.
+            let base_id = egui::Id::unique("editor.base_url");
+            let key_id = egui::Id::unique("editor.api_key");
+            let base = ctx
+                .read_response(base_id)
+                .expect("the Base URL field must be rendered");
+            let key = ctx
+                .read_response(key_id)
+                .expect("the API Key field must be rendered");
+            assert!(
+                screen.contains_rect(base.rect),
+                "the Base URL field is outside the {size:?} window: {:?}",
+                base.rect
+            );
+            assert!(
+                screen.contains_rect(key.rect),
+                "the API Key field is outside the {size:?} window: {:?}",
+                key.rect
+            );
+            assert!(
+                base.rect.width() > 100.0 && key.rect.width() > 100.0,
+                "the fields must be wide enough to type into: {:?} / {:?}",
+                base.rect,
+                key.rect
+            );
+            // The fields must be on their own lines, not squeezed next to
+            // each other: that is what pushed them off the window.
+            assert!(
+                (key.rect.min.y - base.rect.min.y).abs() > 10.0,
+                "the fields must be stacked vertically: {:?} / {:?}",
+                base.rect,
+                key.rect
+            );
+            let save = ctx
+                .read_response(egui::Id::unique("editor.models"))
+                .expect("the model alias field must be rendered");
+            if size.1 >= 720.0 {
+                // The bottom of the editor (and with it the save button) must
+                // be visible without scrolling.
+                assert!(
+                    screen.contains_rect(save.rect),
+                    "the bottom of the editor is outside the {size:?} window: {:?}",
+                    save.rect
+                );
+            }
+        }
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
+        let base_id = egui::Id::unique("editor.base_url");
+        let key_id = egui::Id::unique("editor.api_key");
+
+        // 2) Typing into the Base URL field must change the draft.
+        ctx.memory_mut(|m| m.request_focus(base_id));
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        input.events.push(egui::Event::Text("Z".to_string()));
+        ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+        assert!(
+            app.draft[0].base_url.contains('Z'),
+            "typing into the Base URL field must change the draft, got {:?}",
+            app.draft[0].base_url
+        );
+
+        // 3) The masked API key field accepts input as well.
+        ctx.memory_mut(|m| m.request_focus(key_id));
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        input.events.push(egui::Event::Text("K".to_string()));
+        ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+        assert!(
+            app.draft[0].api_key.contains('K'),
+            "typing into the API Key field must change the draft, got {:?}",
+            app.draft[0].api_key
+        );
+    }
+
+    /// What was typed in the editor must reach the configuration that is
+    /// written to disk, and the API key must stay in plain text in memory
+    /// (it is encrypted only on the way to the disk).
+    #[test]
+    fn edited_upstream_reaches_the_configuration() {
+        let mut app = headless_app();
+        app.draft[0].base_url = "http://new.example:9000/v1".into();
+        app.draft[0].api_key = "sk-brand-new".into();
+
+        let cfg = app.draft_config("127.0.0.1".into());
+        assert_eq!(cfg.upstreams[0].base_url, "http://new.example:9000/v1");
+        assert_eq!(cfg.upstreams[0].api_key, "sk-brand-new");
+        assert_eq!(cfg.upstreams[0].id, app.draft[0].id);
+        assert_eq!(cfg.active_id, app.draft[0].id);
+    }
 
     /// The artwork is embedded in the executable: if it cannot be decoded, the
     /// tray would silently fall back to a plain blue badge.
