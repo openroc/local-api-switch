@@ -267,6 +267,11 @@ struct TrayApp {
     /// The number is kept so that a test can see that the room does not grow
     /// when the page is scrolled.
     model_room: f32,
+    /// The box of the model list in the last frame.
+    ///
+    /// The box is kept so that a test can see that the list reaches the bottom
+    /// of the window.
+    model_list_rect: egui::Rect,
 }
 
 pub fn run(
@@ -353,6 +358,7 @@ pub fn run(
         open_requested,
         models_ui: None,
         model_room: 0.0,
+        model_list_rect: egui::Rect::NOTHING,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -1747,6 +1753,7 @@ impl TrayApp {
                         self.models_ui.as_ref().filter(|m| m.upstream_id == current_id),
                         page,
                         &mut self.model_room,
+                        &mut self.model_list_rect,
                     );
                 } else {
                     ui.label(crate::t!("暂无上游", "No upstream yet"));
@@ -1976,6 +1983,7 @@ fn editor_panel(
     models_view: Option<&ModelsUi>,
     page: PageRoom,
     model_room: &mut f32,
+    model_list_rect: &mut egui::Rect,
 ) {
     let name = u.name.clone();
     let base_url = u.base_url.clone();
@@ -2229,7 +2237,7 @@ fn editor_panel(
                 let room = page.under(ui.cursor().min.y);
                 *model_room = room;
                 let wanted = model_list_height(list.models.len(), room);
-                egui::ScrollArea::vertical()
+                let out = egui::ScrollArea::vertical()
                     .id_salt("editor.model_list")
                     .max_height(wanted)
                     .auto_shrink(egui::Vec2b::new(false, true))
@@ -2241,6 +2249,7 @@ fn editor_panel(
                             }
                         }
                     });
+                *model_list_rect = out.inner_rect;
             }
         });
     });
@@ -2333,6 +2342,7 @@ mod tests {
             open_requested: Arc::new(AtomicBool::new(false)),
             models_ui: None,
             model_room: 0.0,
+            model_list_rect: egui::Rect::NOTHING,
         }
     }
 
@@ -2835,7 +2845,7 @@ mod tests {
     /// I talking to right now?" - the answer belongs into the tooltip.
     #[test]
     fn the_tray_tooltip_names_the_api_in_use() {
-        let mut app = headless_app();
+        let app = headless_app();
         let tooltip = app.tooltip_text();
         assert!(
             tooltip.contains("Test upstream"),
@@ -3047,6 +3057,43 @@ mod tests {
             (app.model_room - room_before).abs() < 0.5,
             "the room below the model list must not change when the page is scrolled: \
              {room_before} -> {}",
+            app.model_room
+        );
+    }
+
+    /// The model list must fill the room that is left in the window.
+    ///
+    /// Bug report: "the upstream has a lot of models, but the right hand side
+    /// of the window still has a lot of empty space". A long list has to reach
+    /// the bottom of the window, and it may never be taller than the room.
+    #[test]
+    fn the_model_list_fills_the_room_down_to_the_bottom() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let height = 700.0;
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, height));
+        app.models_ui = Some(ModelsUi {
+            upstream_id: app.draft[0].id.clone(),
+            running: false,
+            models: (0..30).map(|i| format!("model-{i:02}")).collect(),
+            error: None,
+        });
+
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+
+        let list = app.model_list_rect;
+        // The list takes the whole room that is left below the fields, so it
+        // reaches the bottom of the window and leaves only a small margin.
+        assert!(
+            list.max.y > height - 40.0 && list.max.y <= height - 8.0,
+            "the model list must reach the bottom of the window: {list:?}"
+        );
+        // And it is never taller than that room.
+        assert!(
+            list.height() <= app.model_room + 1.0,
+            "the model list is taller than the room: {list:?} room {}",
             app.model_room
         );
     }
