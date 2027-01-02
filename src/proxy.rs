@@ -25,7 +25,11 @@ const MAX_BUFFERED_BODY: usize = 64 * 1024 * 1024;
 /// Rotate the request log once it grows beyond this size.
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
-type HClient = Client<
+/// The HTTP client used for every outgoing request.
+///
+/// It is public so that the connectivity probe talks to the upstream exactly
+/// the way the forwarder does.
+pub type HClient = Client<
     hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
     BoxBody<Bytes, Infallible>,
 >;
@@ -424,7 +428,7 @@ fn response_path(path: &str) -> &str {
 
 /// Headers contributed by the upstream configuration: static headers plus the
 /// injected API key. They override the client's values for the same name.
-fn upstream_headers(upstream: &Upstream) -> Vec<(HeaderName, HeaderValue)> {
+pub(crate) fn upstream_headers(upstream: &Upstream) -> Vec<(HeaderName, HeaderValue)> {
     let mut out: Vec<(HeaderName, HeaderValue)> = Vec::new();
     for (k, v) in &upstream.headers {
         if HOP_BY_HOP.contains(&k.to_ascii_lowercase().as_str()) {

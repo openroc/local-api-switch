@@ -22,6 +22,23 @@ pub const MENU_LANG_PREFIX: &str = "lang::";
 enum UiEvent {
     Menu(String),
     TrayClick,
+    /// The result of a connectivity test, reported by the runtime task that
+    /// performed it.
+    Probe {
+        upstream_id: String,
+        outcome: crate::probe::ProbeOutcome,
+    },
+}
+
+/// The state of the connectivity test that belongs to one upstream.
+#[derive(Debug, Clone)]
+struct ProbeUi {
+    /// The upstream the test was started for.
+    upstream_id: String,
+    /// A test is still running.
+    running: bool,
+    /// The answer of the finished test.
+    outcome: Option<crate::probe::ProbeOutcome>,
 }
 
 /// Ready-made upstream templates: (Chinese name, English name, base URL,
@@ -171,6 +188,14 @@ fn window_title() -> &'static str {
 struct TrayApp {
     state: Arc<ProxyState>,
     rx: Receiver<UiEvent>,
+    /// Used to report the result of a connectivity test back to the UI thread.
+    tx: std::sync::mpsc::Sender<UiEvent>,
+    /// The runtime of the proxy: the connectivity test runs on it, so the
+    /// interface stays responsive while a slow upstream is contacted.
+    /// `None` in the headless tests, where no runtime exists.
+    runtime: Option<tokio::runtime::Handle>,
+    /// The connectivity test of the upstream that is being edited.
+    probe: Option<ProbeUi>,
     tray: Option<TrayIcon>,
     ctx: Option<egui::Context>,
     menu: Option<Menu>,
@@ -200,7 +225,11 @@ struct TrayApp {
     window_shown: bool,
 }
 
-pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> {
+pub fn run(
+    state: Arc<ProxyState>,
+    start_warning: Option<String>,
+    runtime: tokio::runtime::Handle,
+) -> Result<()> {
     let (tx, rx) = channel::<UiEvent>();
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
@@ -224,7 +253,8 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
             wake(&slot);
         }));
     }
-    drop(tx);
+    // The channel stays alive: the tray handlers and the settings window both
+    // hold a sender, so the receiver never sees a disconnect.
 
     let cfg = state.config.read().clone();
     let icon = make_icon();
@@ -247,6 +277,9 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
         selected: 0,
         state,
         rx,
+        tx: tx.clone(),
+        runtime: Some(runtime),
+        probe: None,
         tray: Some(tray),
         ctx: None,
         menu: Some(menu),
@@ -692,6 +725,54 @@ impl TrayApp {
         }
     }
 
+    /// Test the connectivity to the upstream that is being edited.
+    ///
+    /// The test uses the values that are in the editor right now - not the
+    /// saved configuration - so a URL or a key can be checked before it is
+    /// saved. The request runs on the proxy runtime, so the window keeps
+    /// responding while a slow upstream is contacted.
+    fn start_probe(&mut self) {
+        let Some(upstream) = self.draft.get(self.selected) else {
+            return;
+        };
+        let mut upstream = upstream.clone();
+        // The extra headers live in a text buffer, not in the draft yet.
+        upstream.headers = text_to_kv(&self.headers_text);
+        let upstream_id = upstream.id.clone();
+
+        let Some(runtime) = self.runtime.clone() else {
+            self.probe = Some(ProbeUi {
+                upstream_id,
+                running: false,
+                outcome: Some(crate::probe::ProbeOutcome::failed(
+                    crate::probe::ProbeKind::Unreachable,
+                    "",
+                    crate::t!(
+                        "测试不可用：没有可用的运行时",
+                        "The test is not available: no runtime"
+                    )
+                    .into(),
+                )),
+            });
+            return;
+        };
+
+        let client = self.state.client.clone();
+        let tx = self.tx.clone();
+        self.probe = Some(ProbeUi {
+            upstream_id: upstream_id.clone(),
+            running: true,
+            outcome: None,
+        });
+        runtime.spawn(async move {
+            let outcome = crate::probe::probe(&client, &upstream).await;
+            let _ = tx.send(UiEvent::Probe {
+                upstream_id,
+                outcome,
+            });
+        });
+    }
+
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -746,6 +827,26 @@ impl TrayApp {
                     self.sync_from_config();
                     self.show_window();
                 }
+                UiEvent::Probe {
+                    upstream_id,
+                    outcome,
+                } => {
+                    crate::config::log_line(&crate::tf!(
+                        "连通性测试 {}: {:?}（{} ms）",
+                        "Connectivity test {}: {:?} ({} ms)",
+                        upstream_id,
+                        outcome.kind,
+                        outcome.latency_ms
+                    ));
+                    if let Some(probe) = self.probe.as_mut() {
+                        if probe.upstream_id == upstream_id {
+                            probe.running = false;
+                            probe.outcome = Some(outcome);
+                        }
+                    }
+                    // The answer arrives from another thread: repaint at once.
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -786,7 +887,9 @@ impl TrayApp {
                     self.draw_sidebar(ui);
                     ui.separator();
                     let mut save_clicked = false;
+                    let mut probe_clicked = false;
                     if let Some(u) = self.draft.get_mut(self.selected) {
+                        let current_id = u.id.clone();
                         editor_panel(
                             ui,
                             u,
@@ -795,12 +898,17 @@ impl TrayApp {
                             &mut self.show_key,
                             self.draft_port,
                             &mut save_clicked,
+                            &mut probe_clicked,
+                            self.probe.as_ref().filter(|p| p.upstream_id == current_id),
                         );
                     } else {
                         ui.label(crate::t!("暂无上游", "No upstream yet"));
                     }
                     if save_clicked {
                         self.save_draft();
+                    }
+                    if probe_clicked {
+                        self.start_probe();
                     }
                 });
             });
@@ -1076,6 +1184,63 @@ impl TrayApp {
     }
 }
 
+/// The one-line result of a connectivity test: the text and its colour.
+fn probe_summary(outcome: &crate::probe::ProbeOutcome) -> (String, egui::Color32) {
+    use crate::probe::ProbeKind;
+    let status = outcome.status.map(|s| s.to_string()).unwrap_or_default();
+    match outcome.kind {
+        ProbeKind::Ok => (
+            crate::tf!(
+                "✓ {status} · {ms} ms",
+                "✓ {status} · {ms} ms",
+                status = status,
+                ms = outcome.latency_ms
+            ),
+            egui::Color32::from_rgb(40, 170, 90),
+        ),
+        ProbeKind::Unauthorized => (
+            crate::tf!(
+                "✗ 鉴权被拒（{status}）",
+                "✗ Credentials rejected ({status})",
+                status = status
+            ),
+            egui::Color32::RED,
+        ),
+        ProbeKind::NotFound => (
+            crate::t!("! /models 不存在（404）", "! /models not found (404)").to_string(),
+            egui::Color32::from_rgb(220, 150, 40),
+        ),
+        ProbeKind::Other(code) => (
+            crate::tf!(
+                "✗ 上游返回 {code}",
+                "✗ The upstream returned {code}",
+                code = code
+            ),
+            egui::Color32::RED,
+        ),
+        ProbeKind::Unreachable => (
+            crate::t!("✗ 连不上", "✗ Cannot connect").to_string(),
+            egui::Color32::RED,
+        ),
+    }
+}
+
+/// The details of a connectivity test, shown as a tooltip.
+fn probe_tooltip(outcome: &crate::probe::ProbeOutcome) -> String {
+    let mut lines = vec![crate::tf!(
+        "测试地址：{url}",
+        "Tested URL: {url}",
+        url = outcome.url
+    )];
+    if let Some(error) = &outcome.error {
+        lines.push(error.clone());
+    }
+    if !outcome.body.is_empty() {
+        lines.push(crate::tf!("响应：{body}", "Response: {body}", body = outcome.body));
+    }
+    lines.join("\n")
+}
+
 /// The editor for a single upstream.
 ///
 /// The fields are the only way to change an upstream, so they must be laid out
@@ -1093,8 +1258,11 @@ fn editor_panel(
     show_key: &mut bool,
     port: u16,
     save_clicked: &mut bool,
+    probe_clicked: &mut bool,
+    probe_view: Option<&ProbeUi>,
 ) {
     let name = u.name.clone();
+    let base_url = u.base_url.clone();
     ui.vertical(|ui| {
         egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1115,8 +1283,34 @@ fn editor_panel(
                     {
                         *save_clicked = true;
                     }
+                    let running = probe_view.map(|p| p.running).unwrap_or(false);
+                    let response = ui.add_enabled(
+                        !running,
+                        egui::Button::new(crate::t!("测试", "Test")).min_size(egui::vec2(56.0, 0.0)),
+                    );
+                    let clicked = response
+                        .on_hover_text(&crate::tf!(
+                            "测试到这个上游的连通性：发一个 GET {base_url}/models，看它是否可达、鉴权是否通过",
+                            "Test the connectivity to this upstream: send a GET {base_url}/models and see whether it answers and accepts the credentials",
+                            base_url = base_url
+                        ))
+                        .clicked();
+                    if clicked {
+                        *probe_clicked = true;
+                    }
                 });
             });
+            // The answer of the connectivity test, right below the button.
+            if let Some(probe) = probe_view {
+                ui.horizontal(|ui| {
+                    if probe.running {
+                        ui.colored_label(egui::Color32::GRAY, crate::t!("测试中…", "Testing..."));
+                    } else if let Some(outcome) = &probe.outcome {
+                        let (text, color) = probe_summary(outcome);
+                        ui.colored_label(color, text).on_hover_text(probe_tooltip(outcome));
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label(crate::t!("名称", "Name")).on_hover_text(crate::t!(
                     "上游名称，显示在列表和托盘菜单里",
@@ -1212,9 +1406,47 @@ fn editor_panel(
 mod tests {
     use super::*;
 
+    /// Redirects the configuration to a temporary directory for the time of a
+    /// test that clicks around the window.
+    ///
+    /// A click can hit the save button; the configuration of the user must not
+    /// be rewritten by a test.
+    struct TempAppData {
+        old: Option<std::ffi::OsString>,
+        dir: std::path::PathBuf,
+    }
+
+    impl TempAppData {
+        fn new() -> Self {
+            let old = std::env::var_os("APPDATA");
+            let dir = std::env::temp_dir().join(format!(
+                "local-api-switch-test-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            // SAFETY: the test process is single threaded enough here and the
+            // value is restored when the guard is dropped.
+            unsafe { std::env::set_var("APPDATA", &dir) };
+            Self { old, dir }
+        }
+    }
+
+    impl Drop for TempAppData {
+        fn drop(&mut self) {
+            // SAFETY: see `new`.
+            unsafe {
+                match &self.old {
+                    Some(value) => std::env::set_var("APPDATA", value),
+                    None => std::env::remove_var("APPDATA"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     /// A settings window with one upstream, rendered without a window manager.
-    fn headless_app() -> TrayApp {
-        let mut up = Upstream::new("Test upstream", "http://127.0.0.1:4000/v1");
+    fn headless_app() -> TrayApp {        let mut up = Upstream::new("Test upstream", "http://127.0.0.1:4000/v1");
         up.api_key = "sk-old".into();
         let cfg = Config {
             port: crate::config::DEFAULT_PORT,
@@ -1226,12 +1458,15 @@ mod tests {
             language: crate::i18n::Lang::Zh.code().to_string(),
         };
         let state = ProxyState::new(cfg).expect("the proxy state must be constructible");
-        let (_tx, rx) = channel::<UiEvent>();
+        let (tx, rx) = channel::<UiEvent>();
         let draft = state.config.read().upstreams.clone();
         let draft_active_id = state.config.read().active_id.clone();
         TrayApp {
             state,
             rx,
+            tx,
+            runtime: None,
+            probe: None,
             tray: None,
             ctx: None,
             menu: None,
@@ -1345,6 +1580,226 @@ mod tests {
             "typing into the API Key field must change the draft, got {:?}",
             app.draft[0].api_key
         );
+    }
+
+    /// Ctrl+V must land in the field the user is editing.
+    ///
+    /// The paste itself is produced by egui-winit from the OS clipboard; the
+    /// field must take the text over, whatever the field is.
+    #[test]
+    fn pasting_lands_in_the_focused_field() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
+
+        for (id, check) in [
+            (egui::Id::unique("editor.base_url"), 0usize),
+            (egui::Id::unique("editor.api_key"), 1usize),
+        ] {
+            ctx.memory_mut(|m| m.request_focus(id));
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events.push(egui::Event::Paste("PASTED".into()));
+            ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+
+            let draft = if check == 0 {
+                &app.draft[0].base_url
+            } else {
+                &app.draft[0].api_key
+            };
+            assert!(
+                draft.contains("PASTED"),
+                "the pasted text must reach the field {id:?}, got {draft:?}"
+            );
+        }
+    }
+
+    /// The real Windows clipboard must be reachable.
+    ///
+    /// Without the `clipboard` feature egui-winit falls back to a clipboard
+    /// that only lives inside this process: Ctrl+V then pastes nothing at
+    /// all, because the text was never read from the system clipboard.
+    #[test]
+    #[cfg(windows)]
+    fn the_system_clipboard_is_reachable() {
+        let mut clip = arboard::Clipboard::new().expect("the Windows clipboard must open");
+        // Whatever another process put there has to be visible to us.
+        let external = clip.get_text().ok();
+        eprintln!("clipboard now holds: {external:?}");
+        let marker = format!("local-api-switch-clipboard-{}", std::process::id());
+        clip.set_text(marker.clone()).expect("the clipboard must be writable");
+        assert_eq!(
+            clip.get_text().ok().as_deref(),
+            Some(marker.as_str()),
+            "the clipboard must round-trip through the system clipboard"
+        );
+    }
+
+    /// The connectivity test button must be there and must really start the
+    /// test.
+    ///
+    /// The button is looked up the way a user finds it: by clicking. The
+    /// settings window is rendered headlessly, the click is simulated on a
+    /// grid until the test starts - if the button were missing, moved out of
+    /// the window or wired to nothing, this test would never find it.
+    #[test]
+    fn the_connectivity_test_button_starts_the_test() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
+
+        // The hunt clicks around the window: it must not touch the
+        // configuration of the user.
+        let _guard = TempAppData::new();
+
+        // The first frame establishes the layout of the window.
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+
+        let name = ctx
+            .read_response(egui::Id::unique("editor.name"))
+            .expect("the name field must be rendered")
+            .rect;
+        let top = ctx
+            .read_response(egui::Id::unique("top.bind"))
+            .expect("the listen address field must be rendered")
+            .rect;
+
+        // The header of the editor sits between the top bar and the name
+        // field; the buttons in it are aligned to the right.
+        let mut found = None;
+        'outer: for y in (top.max.y as i32 + 6..=name.min.y as i32 - 6).step_by(5) {
+            for x in (name.min.x as i32 - 40..=screen.max.x as i32 - 12).step_by(8) {
+                let pos = egui::pos2(x as f32, y as f32);
+                let mut input = egui::RawInput::default();
+                input.screen_rect = Some(screen);
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+                if app.probe.is_some() {
+                    found = Some(pos);
+                    break 'outer;
+                }
+            }
+        }
+
+        let pos = found.expect("the test button must be there and must start the test");
+        eprintln!("the connectivity test button was found at {pos:?}");
+        eprintln!(
+            "anchors: top {top:?} name {name:?} base {:?}",
+            ctx.read_response(egui::Id::unique("editor.base_url"))
+                .expect("the Base URL field must be rendered")
+                .rect
+        );
+        let probe = app.probe.as_ref().expect("the test must have been started");
+        assert_eq!(probe.upstream_id, app.draft[0].id);
+    }
+
+    /// The connectivity test must really run and its answer must come back
+    /// to the window.
+    ///
+    /// The test is started with the values of the editor, runs on the proxy
+    /// runtime and reports its result through the event channel, so the button
+    /// has to end up showing an answer instead of spinning forever.
+    #[test]
+    fn the_connectivity_test_reports_the_result_of_the_upstream() {
+        let mut app = headless_app();
+        // Nothing listens on port 1: the probe must report "cannot connect".
+        app.draft[0].base_url = "http://127.0.0.1:1/v1".into();
+
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime must be constructible");
+        app.runtime = Some(runtime.handle().clone());
+
+        app.start_probe();
+        let probe = app.probe.as_ref().expect("the test must have been started");
+        assert!(probe.running, "the test must be running right after the click");
+        assert_eq!(probe.upstream_id, app.draft[0].id);
+
+        // Wait for the answer of the background task.
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_events(&ctx);
+            let done = app
+                .probe
+                .as_ref()
+                .map(|p| !p.running && p.outcome.is_some())
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the connectivity test must report a result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let probe = app.probe.as_ref().expect("the test state must be kept");
+        let outcome = probe.outcome.as_ref().expect("the result must be kept");
+        assert_eq!(
+            outcome.kind,
+            crate::probe::ProbeKind::Unreachable,
+            "a dead host must be reported as unreachable: {outcome:?}"
+        );
+        // The answer must also be readable as a sentence.
+        let (text, _) = probe_summary(outcome);
+        assert!(!text.is_empty(), "the result must have a text");
+        assert!(
+            probe_tooltip(outcome).contains("127.0.0.1:1"),
+            "the tooltip must name the tested URL"
+        );
+
+        // The line with the answer must not push the editor out of the window.
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+        let base = ctx
+            .read_response(egui::Id::unique("editor.base_url"))
+            .expect("the Base URL field must be rendered")
+            .rect;
+        let models = ctx
+            .read_response(egui::Id::unique("editor.models"))
+            .expect("the model alias field must be rendered")
+            .rect;
+        assert!(
+            screen.contains_rect(base) && screen.contains_rect(models),
+            "the editor must stay inside the window: {base:?} / {models:?}"
+        );
+    }
+
+    /// The different answers of a connectivity test must be told apart.
+    #[test]
+    fn the_connectivity_result_is_reported_in_words() {
+        let make = |kind, status| crate::probe::ProbeOutcome {
+            kind,
+            status,
+            latency_ms: 42,
+            error: None,
+            url: "http://127.0.0.1:4000/v1/models".into(),
+            body: String::new(),
+        };
+        let (ok, _) = probe_summary(&make(crate::probe::ProbeKind::Ok, Some(200)));
+        assert!(ok.contains("200"), "the status must be shown: {ok}");
+        let (denied, _) = probe_summary(&make(crate::probe::ProbeKind::Unauthorized, Some(401)));
+        assert!(denied.contains("401"), "the status must be shown: {denied}");
+        let (missing, _) = probe_summary(&make(crate::probe::ProbeKind::NotFound, Some(404)));
+        assert!(missing.contains("404"), "the status must be shown: {missing}");
+        let (broken, _) = probe_summary(&make(crate::probe::ProbeKind::Unreachable, None));
+        assert!(!broken.is_empty(), "even a dead host must be described");
     }
 
     /// The window must stay compact.

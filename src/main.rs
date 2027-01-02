@@ -4,6 +4,7 @@
 
 mod config;
 mod i18n;
+mod probe;
 mod proxy;
 mod tray;
 
@@ -54,7 +55,9 @@ fn run() -> Result<()> {
     });
 
     // Tray + egui config window run on the main thread (Win32 message loop requirement).
-    let tray_result = tray::run(state, warning);
+    // The runtime handle travels with it: the connectivity test runs as a task
+    // on the proxy runtime, so the interface never blocks.
+    let tray_result = tray::run(state, warning, rt.handle().clone());
 
     let _ = shutdown_tx.send(true);
     let _ = rt.block_on(proxy_handle);
