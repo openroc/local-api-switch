@@ -53,6 +53,11 @@ pub struct ProbeOutcome {
     pub url: String,
     /// A short excerpt of the response body.
     pub body: String,
+    /// The model ids of the answer, when the tested endpoint is `/models`.
+    ///
+    /// Empty for every other answer: a connectivity test must not pretend to
+    /// have seen models when it only saw an error page.
+    pub models: Vec<String>,
 }
 
 impl ProbeOutcome {
@@ -65,6 +70,7 @@ impl ProbeOutcome {
             error: Some(error),
             url: url.to_string(),
             body: String::new(),
+            models: Vec::new(),
         }
     }
 }
@@ -188,6 +194,7 @@ async fn probe_once(
                 error: Some(e.to_string()),
                 url: url.to_string(),
                 body: String::new(),
+                models: Vec::new(),
             };
         }
         Err(_) => {
@@ -202,6 +209,7 @@ async fn probe_once(
                 )),
                 url: url.to_string(),
                 body: String::new(),
+                models: Vec::new(),
             };
         }
     };
@@ -217,6 +225,13 @@ async fn probe_once(
     let excerpt = String::from_utf8_lossy(&bytes[..bytes.len().min(BODY_EXCERPT)])
         .trim()
         .to_string();
+    // The answer doubles as the model list of the settings window: only a
+    // successful answer of a `/models` endpoint is turned into model ids.
+    let models = if (200..300).contains(&status) && url.ends_with("/models") {
+        parse_models(&bytes)
+    } else {
+        Vec::new()
+    };
     ProbeOutcome {
         kind: classify(status),
         status: Some(status),
@@ -224,7 +239,35 @@ async fn probe_once(
         error: None,
         url: url.to_string(),
         body: excerpt,
+        models,
     }
+}
+
+/// Model ids of a `/models` answer.
+///
+/// The shape is the OpenAI list shape (`{"data":[{"id":"..."}]}`), read from
+/// the same body that the excerpt came from, so the settings window shows what
+/// the upstream really offers instead of a hand-written list. Ids that appear
+/// twice are kept once, and the order of the upstream is kept.
+fn parse_models(bytes: &[u8]) -> Vec<String> {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(items) = json.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() || out.iter().any(|m| m == id) {
+            continue;
+        }
+        out.push(id.to_string());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -365,5 +408,38 @@ mod tests {
             outcome.error.as_deref().unwrap_or_default().contains("http"),
             "the error must explain the missing scheme: {outcome:?}"
         );
+    }
+
+    /// The model list is what the settings window shows: the ids of the
+    /// `/models` answer, in the order of the upstream and without duplicates.
+    #[test]
+    fn the_model_ids_are_read_from_the_answer() {
+        let body = r#"{"object":"list","data":[
+            {"id":"gpt-4o","object":"model"},
+            {"id":"  ","object":"model"},
+            {"id":"gpt-4o-mini","object":"model"},
+            {"id":"gpt-4o","object":"model"}
+        ]}"#;
+        assert_eq!(
+            parse_models(body.as_bytes()),
+            vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]
+        );
+        // An error page or an unrelated body is not a model list.
+        assert!(parse_models(b"not json").is_empty());
+        assert!(parse_models(b"{\"error\":\"nope\"}").is_empty());
+    }
+
+    /// The connectivity test must hand the model list to the settings window.
+    #[tokio::test]
+    async fn the_probe_returns_the_models_of_the_upstream() {
+        let body = "{\"data\":[{\"id\":\"alpha\"},{\"id\":\"beta\"}]}";
+        let (base, server) = serve_once("200 OK", body).await;
+        let up = Upstream::new("models", &format!("{base}/v1"));
+
+        let outcome = probe(&client(), &up).await;
+        let _ = server.await;
+
+        assert_eq!(outcome.kind, ProbeKind::Ok, "outcome: {outcome:?}");
+        assert_eq!(outcome.models, vec!["alpha".to_string(), "beta".to_string()]);
     }
 }

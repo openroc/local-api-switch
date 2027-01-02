@@ -29,6 +29,13 @@ enum UiEvent {
         upstream_id: String,
         outcome: crate::probe::ProbeOutcome,
     },
+    /// The model list of one upstream, reported by the request that fetched it.
+    /// Kept apart from `Probe`: the settings window only needs the ids, and the
+    /// connectivity test shows the latency and the status.
+    Models {
+        upstream_id: String,
+        models: Result<Vec<String>, String>,
+    },
 }
 
 /// The state of the connectivity test that belongs to one upstream.
@@ -40,6 +47,22 @@ struct ProbeUi {
     running: bool,
     /// The answer of the finished test.
     outcome: Option<crate::probe::ProbeOutcome>,
+}
+
+/// The model list of the upstream that is being edited, or why it failed.
+///
+/// It comes from the upstream itself (`GET /models`), so the settings window
+/// offers what the upstream really has instead of a hand-written list.
+#[derive(Debug, Clone)]
+struct ModelsUi {
+    /// The upstream the list was fetched for.
+    upstream_id: String,
+    /// The request is still running.
+    running: bool,
+    /// The model ids of the answer.
+    models: Vec<String>,
+    /// Why the list could not be fetched.
+    error: Option<String>,
 }
 
 /// Ready-made upstream templates: (Chinese name, English name, base URL,
@@ -237,6 +260,8 @@ struct TrayApp {
     /// egui loop knows that the window is on screen and does not hide it
     /// again.
     open_requested: Arc<AtomicBool>,
+    /// The model list of the upstream in the editor, fetched from that upstream.
+    models_ui: Option<ModelsUi>,
 }
 
 pub fn run(
@@ -317,6 +342,7 @@ pub fn run(
         window_shown: false,
         pending_restore: false,
         open_requested,
+        models_ui: None,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -515,6 +541,45 @@ fn text_to_kv(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// The alias (left hand side) of one line of the alias text.
+///
+/// A line without `=` is read as a lone alias, so a stray line still tells
+/// which alias is on it.
+fn alias_of_line(line: &str) -> &str {
+    line.trim().split('=').next().unwrap_or_default().trim()
+}
+
+/// Add or drop one line of the alias text: `model=model`.
+///
+/// The picked model only gets an alias - a model that is not in the list keeps
+/// being passed through unchanged, so picking is not a whitelist. Taking a
+/// model away again only removes its own line; the lines of the other models
+/// keep their order.
+fn toggle_alias(models_text: &str, model: &str) -> String {
+    if models_text.lines().any(|l| alias_of_line(l) == model) {
+        let kept: Vec<&str> = models_text
+            .lines()
+            .filter(|l| alias_of_line(l) != model)
+            .collect();
+        return if kept.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", kept.join("\n"))
+        };
+    }
+    let line = format!("{model}={model}");
+    if models_text.trim().is_empty() {
+        return format!("{line}\n");
+    }
+    let mut out = String::from(models_text);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&line);
+    out.push('\n');
+    out
+}
+
 impl TrayApp {
     fn sync_from_config(&mut self) {
         let cfg = self.state.config.read().clone();
@@ -531,6 +596,17 @@ impl TrayApp {
     }
 
     fn load_editor(&mut self) {
+        // The model list belongs to the upstream in the editor: another
+        // upstream means another list, fetched with its own credentials. The
+        // list of the same upstream survives a reload of the window.
+        let fetched_for = self.models_ui.as_ref().map(|m| m.upstream_id.clone());
+        if let Some(u) = self.draft.get(self.selected) {
+            if fetched_for.as_deref() != Some(u.id.as_str()) {
+                self.models_ui = None;
+            }
+        } else {
+            self.models_ui = None;
+        }
         if let Some(u) = self.draft.get(self.selected) {
             self.headers_text = kv_to_text(&u.headers);
             self.models_text = kv_to_text(&u.model_map);
@@ -538,6 +614,9 @@ impl TrayApp {
             self.headers_text.clear();
             self.models_text.clear();
         }
+        // The model list of this upstream is fetched as soon as the window
+        // shows it, so the settings page offers the models without a click.
+        self.fetch_models(false);
     }
 
     fn save_editor(&mut self) {
@@ -918,6 +997,82 @@ impl TrayApp {
         });
     }
 
+    /// Ask the upstream for its model list.
+    ///
+    /// The request is the very same one as the connectivity test: a
+    /// `GET {base}/models` with the headers of the editor, so the list
+    /// describes the configuration the user is looking at right now. It runs
+    /// on the proxy runtime, so the window keeps responding.
+    ///
+    /// The model list is only asked for once per upstream: the button in the
+    /// editor fetches it again when it was already shown, and switching the
+    /// editor to another upstream fetches its own list.
+    fn fetch_models(&mut self, force: bool) {
+        let Some(upstream) = self.draft.get(self.selected) else {
+            return;
+        };
+        let upstream_id = upstream.id.clone();
+        if let Some(ui) = &self.models_ui {
+            if ui.upstream_id == upstream_id && (ui.running || !force) {
+                return;
+            }
+        }
+        let mut upstream = upstream.clone();
+        // The extra headers live in a text buffer, not in the draft yet.
+        upstream.headers = text_to_kv(&self.headers_text);
+
+        let Some(runtime) = self.runtime.clone() else {
+            self.models_ui = Some(ModelsUi {
+                upstream_id,
+                running: false,
+                models: Vec::new(),
+                error: Some(crate::t!(
+                    "无法获取模型列表：没有可用的运行时",
+                    "The model list cannot be fetched: no runtime"
+                )
+                .into()),
+            });
+            return;
+        };
+        let client = self.state.client.clone();
+        let tx = self.tx.clone();
+        self.models_ui = Some(ModelsUi {
+            upstream_id: upstream_id.clone(),
+            running: true,
+            models: Vec::new(),
+            error: None,
+        });
+        runtime.spawn(async move {
+            let outcome = crate::probe::probe(&client, &upstream).await;
+            let models = match outcome.kind {
+                crate::probe::ProbeKind::Ok => Ok(outcome.models),
+                crate::probe::ProbeKind::Unauthorized => Err(crate::t!(
+                    "鉴权被拒（401/403），模型列表无法获取",
+                    "The credentials were rejected (401/403), no model list"
+                )
+                .into()),
+                crate::probe::ProbeKind::NotFound => Err(crate::t!(
+                    "上游没有 /models 接口，模型列表无法获取",
+                    "The upstream has no /models endpoint, no model list"
+                )
+                .into()),
+                crate::probe::ProbeKind::Other(code) => Err(crate::tf!(
+                    "上游返回 {code}，模型列表无法获取",
+                    "The upstream returned {code}, no model list",
+                    code = code
+                )),
+                crate::probe::ProbeKind::Unreachable => Err(outcome
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| crate::t!("连不上上游", "The upstream cannot be reached").into())),
+            };
+            let _ = tx.send(UiEvent::Models {
+                upstream_id,
+                models,
+            });
+        });
+    }
+
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -992,6 +1147,28 @@ impl TrayApp {
                     // The answer arrives from another thread: repaint at once.
                     ctx.request_repaint();
                 }
+                UiEvent::Models { upstream_id, models } => {
+                    crate::config::log_line(&crate::tf!(
+                        "模型列表 {}: {}",
+                        "Model list {}: {}",
+                        upstream_id,
+                        match &models {
+                            Ok(list) => crate::tf!("{count} 个", "{count} items", count = list.len()),
+                            Err(e) => e.clone(),
+                        }
+                    ));
+                    if let Some(ui) = self.models_ui.as_mut() {
+                        if ui.upstream_id == upstream_id {
+                            ui.running = false;
+                            match models {
+                                Ok(list) => ui.models = list,
+                                Err(e) => ui.error = Some(e),
+                            }
+                        }
+                    }
+                    // The answer arrives from another thread: repaint at once.
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -1038,6 +1215,8 @@ impl TrayApp {
                     ui.separator();
                     let mut save_clicked = false;
                     let mut probe_clicked = false;
+                    let mut fetch_clicked = false;
+                    let mut picked: Option<String> = None;
                     if let Some(u) = self.draft.get_mut(self.selected) {
                         let current_id = u.id.clone();
                         editor_panel(
@@ -1049,7 +1228,10 @@ impl TrayApp {
                             self.draft_port,
                             &mut save_clicked,
                             &mut probe_clicked,
+                            &mut fetch_clicked,
+                            &mut picked,
                             self.probe.as_ref().filter(|p| p.upstream_id == current_id),
+                            self.models_ui.as_ref().filter(|m| m.upstream_id == current_id),
                         );
                     } else {
                         ui.label(crate::t!("暂无上游", "No upstream yet"));
@@ -1059,6 +1241,15 @@ impl TrayApp {
                     }
                     if probe_clicked {
                         self.start_probe();
+                    }
+                    if fetch_clicked {
+                        self.fetch_models(true);
+                    }
+                    if let Some(model) = picked {
+                        // The list was already drawn with the text as it was,
+                        // so the alias line is added afterwards: the next frame
+                        // shows the model as picked.
+                        self.models_text = toggle_alias(&self.models_text, &model);
                     }
                 });
             });
@@ -1409,7 +1600,10 @@ fn editor_panel(
     port: u16,
     save_clicked: &mut bool,
     probe_clicked: &mut bool,
+    fetch_clicked: &mut bool,
+    picked: &mut Option<String>,
     probe_view: Option<&ProbeUi>,
+    models_view: Option<&ModelsUi>,
 ) {
     let name = u.name.clone();
     let base_url = u.base_url.clone();
@@ -1548,6 +1742,80 @@ fn editor_panel(
                         .desired_width(360.0),
                 );
             });
+            // The model list of this upstream, read from the upstream itself.
+            // A picked model only adds its alias line; a model that is not
+            // picked is passed through unchanged.
+            // A line counts as "this model" when its right hand side names the
+            // model (that is how a generated alias is written) or when its left
+            // hand side is the model itself.
+            let chosen: Vec<String> = text_to_kv(models_text)
+                .iter()
+                .flat_map(|(k, v)| [k.clone(), v.clone()])
+                .collect();
+            ui.horizontal(|ui| {
+                ui.label(crate::t!("模型列表", "Models")).on_hover_text(crate::t!(
+                    "向上游要一份模型列表（GET /models）。点一个模型就把它的别名写进上面的「模型别名」，再点一次取消；没选中的模型照旧原样转发",
+                    "Fetches the model list of the upstream (GET /models). Click a model to write its alias into the alias field above, click again to drop it; a model that is not picked is passed through unchanged"
+                ));
+                let running = models_view.map(|m| m.running).unwrap_or(false);
+                let response = ui.add_enabled(
+                    !running,
+                    egui::Button::new(crate::t!("获取模型", "Fetch models"))
+                        .min_size(egui::vec2(88.0, 0.0)),
+                );
+                if response
+                    .on_hover_text(&crate::tf!(
+                        "发一个 GET {base_url}/models，取回这个上游可用的模型列表",
+                        "Send a GET {base_url}/models and read the models this upstream offers",
+                        base_url = base_url
+                    ))
+                    .clicked()
+                {
+                    *fetch_clicked = true;
+                }
+                match models_view {
+                    Some(m) if m.running => {
+                        ui.colored_label(egui::Color32::GRAY, crate::t!("获取中…", "Fetching..."));
+                    }
+                    Some(m) => {
+                        if let Some(error) = &m.error {
+                            ui.colored_label(egui::Color32::RED, error);
+                        } else if m.models.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 150, 40),
+                                crate::t!("上游没有列出模型", "The upstream listed no model"),
+                            );
+                        } else {
+                            ui.label(crate::tf!(
+                                "{count} 个模型，点一下选中",
+                                "{count} models, click to pick",
+                                count = m.models.len()
+                            ));
+                        }
+                    }
+                    None => {
+                        ui.colored_label(
+                            egui::Color32::GRAY,
+                            crate::t!("还没有获取过模型列表", "No model list was fetched yet"),
+                        );
+                    }
+                }
+            });
+            if let Some(list) = models_view.filter(|m| m.error.is_none() && !m.models.is_empty()) {
+                egui::ScrollArea::vertical()
+                    .id_salt("editor.model_list")
+                    .max_height(150.0)
+                    .auto_shrink(egui::Vec2b::new(false, true))
+                    .show(ui, |ui| {
+                        for model in &list.models {
+                            // A model with an alias line of its own is picked.
+                            let mut checked = chosen.iter().any(|k| k == model);
+                            if ui.checkbox(&mut checked, model.as_str()).changed() {
+                                *picked = Some(model.clone());
+                            }
+                        }
+                    });
+            }
         });
     });
 }
@@ -1596,7 +1864,8 @@ mod tests {
     }
 
     /// A settings window with one upstream, rendered without a window manager.
-    fn headless_app() -> TrayApp {        let mut up = Upstream::new("Test upstream", "http://127.0.0.1:4000/v1");
+    fn headless_app() -> TrayApp {
+        let mut up = Upstream::new("Test upstream", "http://127.0.0.1:4000/v1");
         up.api_key = "sk-old".into();
         let cfg = Config {
             port: crate::config::DEFAULT_PORT,
@@ -1636,6 +1905,7 @@ mod tests {
             window_shown: true,
             pending_restore: false,
             open_requested: Arc::new(AtomicBool::new(false)),
+            models_ui: None,
         }
     }
 
@@ -1943,6 +2213,7 @@ mod tests {
             error: None,
             url: "http://127.0.0.1:4000/v1/models".into(),
             body: String::new(),
+            models: Vec::new(),
         };
         let (ok, _) = probe_summary(&make(crate::probe::ProbeKind::Ok, Some(200)));
         assert!(ok.contains("200"), "the status must be shown: {ok}");
@@ -1954,8 +2225,178 @@ mod tests {
         assert!(!broken.is_empty(), "even a dead host must be described");
     }
 
-    /// The window must stay compact.
+    /// Picking a model only writes its alias line.
     ///
+    /// Bug report: "let the settings page fetch the models of the upstream so
+    /// they can be picked". A pick must not turn into a whitelist: a model
+    /// without an alias is passed through unchanged.
+    #[test]
+    fn picking_a_model_writes_one_alias_line_and_dropping_it_removes_it() {
+        assert_eq!(toggle_alias("", "gpt-4o"), "gpt-4o=gpt-4o\n");
+        assert_eq!(
+            toggle_alias("gpt-4o=gpt-4o\n", "gpt-4o"),
+            "",
+            "picking the model again must take its line away"
+        );
+        assert_eq!(
+            toggle_alias("mine=real\n", "gpt-4o"),
+            "mine=real\ngpt-4o=gpt-4o\n",
+            "the line of another alias must be kept"
+        );
+        assert_eq!(
+            toggle_alias("gpt-4o=gpt-4o\nother=other\n", "gpt-4o"),
+            "other=other\n",
+            "only the own line must be dropped"
+        );
+        assert_eq!(
+            toggle_alias("gpt-4o=gpt-4o", "gpt-4o"),
+            "",
+            "a text without a trailing line break is handled too"
+        );
+    }
+
+    /// The alias text of the editor is what the forwarder gets: the generated
+    /// line has to parse back to the model name, otherwise the pick would look
+    /// like it worked and change nothing.
+    #[test]
+    fn a_picked_model_is_readable_as_a_model_alias() {
+        let text = toggle_alias("", "llama-3.1-70b");
+        assert_eq!(text_to_kv(&text), text_to_kv("llama-3.1-70b=llama-3.1-70b"));
+
+        let picked = toggle_alias("a=a\n", "llama-3.1-70b");
+        let map = text_to_kv(&picked);
+        assert_eq!(map.len(), 2, "both models must be aliased: {picked}");
+        assert_eq!(
+            map.get("llama-3.1-70b").map(String::as_str),
+            Some("llama-3.1-70b")
+        );
+    }
+
+    /// The model list belongs to the upstream that is being edited: switching
+    /// the editor to another upstream must not keep the list of the old one.
+    #[test]
+    fn the_model_list_of_another_upstream_is_not_reused() {
+        let mut app = headless_app();
+        app.models_ui = Some(ModelsUi {
+            upstream_id: app.draft[0].id.clone(),
+            running: false,
+            models: vec!["gpt-4o".into()],
+            error: None,
+        });
+        app.load_editor();
+        assert!(
+            app.models_ui.is_some(),
+            "the list of the upstream in the editor must survive a reload"
+        );
+
+        app.draft.push(Upstream::new("Second", "http://127.0.0.1:4000/v1"));
+        app.selected = app.draft.len() - 1;
+        app.load_editor();
+        let shown = app
+            .models_ui
+            .as_ref()
+            .map(|m| (m.upstream_id.clone(), m.models.clone(), m.error.clone()))
+            .unwrap_or_default();
+        assert_ne!(
+            shown.1,
+            vec!["gpt-4o".to_string()],
+            "the model list of another upstream must not be shown here: {shown:?}"
+        );
+        assert_eq!(shown.0, app.draft[app.selected].id, "the list belongs to the upstream in the editor");
+    }
+
+    /// The model list must really be clickable: a click on a model has to end
+    /// up as an alias line in the editor.
+    ///
+    /// The window is rendered headlessly, so the click is hunted over the
+    /// rows below the alias field - if the list did not draw itself, or a click
+    /// did not reach the checkbox, this test would never find its match.
+    #[test]
+    fn clicking_a_model_in_the_list_adds_its_alias() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
+
+        // The upstream answers with a model list; the request itself does not
+        // run here - the list is put into the window directly.
+        app.models_ui = Some(ModelsUi {
+            upstream_id: app.draft[0].id.clone(),
+            running: false,
+            models: vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+            error: None,
+        });
+
+        let render = |app: &mut TrayApp, ctx: &egui::Context| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+        };
+        render(&mut app, &ctx);
+
+        let models = ctx
+            .read_response(egui::Id::unique("editor.models"))
+            .expect("the alias field must be rendered")
+            .rect;
+        assert!(
+            screen.contains_rect(models),
+            "the alias field must be inside the window: {models:?}"
+        );
+
+        // The list sits below the alias field: hunt the rows there.
+        let mut found = None;
+        for y in (models.max.y as i32 + 4..=screen.max.y as i32 - 8).step_by(6) {
+            for x in (models.min.x as i32 - 100..=models.min.x as i32 + 260).step_by(8) {
+                let pos = egui::pos2(x as f32, y as f32);
+                let mut input = egui::RawInput::default();
+                input.screen_rect = Some(screen);
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+                if text_to_kv(&app.models_text).contains_key("gpt-4o") {
+                    found = Some(pos);
+                    break;
+                }
+                // A stray click on the fetch button takes the list away; it has
+                // to come back so the hunt can go on.
+                if let Some(list) = app.models_ui.as_mut() {
+                    if list.error.is_some() || list.models.is_empty() {
+                        list.models = vec!["gpt-4o".into(), "gpt-4o-mini".into()];
+                        list.error = None;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+
+        let pos = found.expect("clicking a model must write its alias line");
+        let aliases = text_to_kv(&app.models_text);
+        assert_eq!(
+            aliases.get("gpt-4o").map(String::as_str),
+            Some("gpt-4o"),
+            "the picked model must be aliased, and only that: {aliases:?}"
+        );
+        assert_eq!(
+            aliases.len(),
+            1,
+            "a click must not write the other model too: {aliases:?}"
+        );
+        eprintln!("the model row was clicked at {pos:?}");
+    }
+
+    /// The window must stay compact.
     /// The explanations were moved into hover tooltips, so the window itself
     /// must show only the controls - and everything has to fit into it without
     /// scrolling.
