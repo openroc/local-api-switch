@@ -262,6 +262,11 @@ struct TrayApp {
     open_requested: Arc<AtomicBool>,
     /// The model list of the upstream in the editor, fetched from that upstream.
     models_ui: Option<ModelsUi>,
+    /// The room that was left below the model list in the last frame.
+    ///
+    /// The number is kept so that a test can see that the room does not grow
+    /// when the page is scrolled.
+    model_room: f32,
 }
 
 pub fn run(
@@ -347,6 +352,7 @@ pub fn run(
         pending_restore: false,
         open_requested,
         models_ui: None,
+        model_room: 0.0,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -1208,6 +1214,141 @@ impl eframe::App for TrayApp {
     }
 }
 
+/// The width of the column that carries the list of upstreams.
+const SIDEBAR_WIDTH: f32 = 246.0;
+
+/// The width of the labels in the editor, so that the fields line up.
+const LABEL_WIDTH: f32 = 84.0;
+
+/// One row of the editor: a label on the left and the field on the right.
+///
+/// The label column has a fixed width, so the fields of every row start at
+/// the same place.
+fn field_row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        let text = egui::RichText::new(label).color(ui.visuals().weak_text_color());
+        ui.add_sized(
+            [LABEL_WIDTH, ui.spacing().interact_size.y],
+            egui::Label::new(text),
+        )
+        .on_hover_text(tip);
+        add(ui);
+    });
+}
+
+/// The colours of the settings window.
+///
+/// They follow the light or the dark theme of the system, so the window does
+/// not look like a foreign object next to the other windows of the desktop.
+struct Palette {
+    accent: egui::Color32,
+    ok: egui::Color32,
+    warn: egui::Color32,
+    err: egui::Color32,
+    card: egui::Color32,
+    card_hover: egui::Color32,
+    card_selected: egui::Color32,
+    border: egui::Color32,
+    muted: egui::Color32,
+}
+
+fn palette(ui: &egui::Ui) -> Palette {
+    if ui.visuals().dark_mode {
+        Palette {
+            accent: egui::Color32::from_rgb(72, 140, 240),
+            ok: egui::Color32::from_rgb(70, 190, 120),
+            warn: egui::Color32::from_rgb(235, 170, 60),
+            err: egui::Color32::from_rgb(235, 90, 90),
+            card: egui::Color32::from_rgb(38, 38, 43),
+            card_hover: egui::Color32::from_rgb(50, 50, 56),
+            card_selected: egui::Color32::from_rgb(32, 52, 88),
+            border: egui::Color32::from_rgb(64, 64, 72),
+            muted: egui::Color32::from_rgb(150, 150, 160),
+        }
+    } else {
+        Palette {
+            accent: egui::Color32::from_rgb(40, 120, 220),
+            ok: egui::Color32::from_rgb(30, 150, 80),
+            warn: egui::Color32::from_rgb(200, 140, 30),
+            err: egui::Color32::from_rgb(200, 60, 60),
+            card: egui::Color32::from_rgb(252, 252, 253),
+            card_hover: egui::Color32::from_rgb(240, 244, 250),
+            card_selected: egui::Color32::from_rgb(222, 236, 252),
+            border: egui::Color32::from_rgb(220, 222, 228),
+            muted: egui::Color32::from_rgb(122, 126, 134),
+        }
+    }
+}
+
+/// The background of a pill: the same hue as its text, but very soft.
+fn tint(color: egui::Color32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40)
+}
+
+/// A rounded card that groups the controls of one area.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let p = palette(ui);
+    egui::Frame::new()
+        .fill(p.card)
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .show(ui, add);
+}
+
+/// A small coloured label, used for the state of the forwarder.
+fn pill(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(tint(color))
+        .corner_radius(9.0)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text.into()).size(12.0).color(color));
+        })
+        .response
+}
+
+/// A short message of the app, on a coloured ground.
+fn notice_card(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    egui::Frame::new()
+        .fill(tint(color))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .stroke(egui::Stroke::new(1.0, color))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(color));
+        });
+}
+
+/// The title of a group of controls.
+fn section_title(ui: &mut egui::Ui, text: &str) {
+    let p = palette(ui);
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(text).size(11.0).strong().color(p.muted));
+}
+
+/// The button that carries the main action of a card.
+fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.into()).color(egui::Color32::WHITE))
+        .fill(egui::Color32::from_rgb(56, 132, 235))
+        .corner_radius(6.0)
+}
+
+/// A quiet button.
+fn quiet_button(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(text.into()).corner_radius(6.0)
+}
+
+/// A short text, cut off with an ellipsis when it is too long for its place.
+fn shorten(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 impl TrayApp {
     /// The settings window.
     ///
@@ -1215,68 +1356,53 @@ impl TrayApp {
     /// tooltip, so the window itself shows nothing but the controls and the
     /// current state.
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
+        self.draw_page(ui, 0.0);
+    }
+
+    /// The page of the window.
+    ///
+    /// `scroll` is how far the page is scrolled down. The window scrolls the
+    /// page itself when the wheel turns; the value is the seam that lets a
+    /// test draw the window in a scrolled state, so that the room below the
+    /// model list can be checked while the page is scrolled.
+    fn draw_page(&mut self, ui: &mut egui::Ui, scroll: f32) {
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .vertical_scroll_offset(scroll)
+                .show(ui, |ui| {
+                // The page scrolls, so the room that is left below the model
+                // list is measured from the top of the page. The height of the
+                // list then stays the same however far the page is scrolled.
+                let page = PageRoom {
+                    top: ui.cursor().min.y,
+                    height: ui.clip_rect().height(),
+                    bottom: ui.clip_rect().max.y,
+                };
                 self.draw_top_bar(ui);
+                let p = palette(ui);
                 if let Some(err) = &self.error {
-                    ui.colored_label(egui::Color32::RED, err);
+                    notice_card(ui, err, p.err);
                 }
                 if let Some(ok) = &self.notice {
-                    ui.colored_label(egui::Color32::from_rgb(40, 170, 90), ok);
+                    notice_card(ui, ok, p.ok);
                 }
-                ui.separator();
+                ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     self.draw_sidebar(ui);
-                    ui.separator();
-                    let mut save_clicked = false;
-                    let mut probe_clicked = false;
-                    let mut fetch_clicked = false;
-                    let mut picked: Option<String> = None;
-                    if let Some(u) = self.draft.get_mut(self.selected) {
-                        let current_id = u.id.clone();
-                        editor_panel(
-                            ui,
-                            u,
-                            &mut self.headers_text,
-                            &mut self.models_text,
-                            &mut self.show_key,
-                            self.draft_port,
-                            &mut save_clicked,
-                            &mut probe_clicked,
-                            &mut fetch_clicked,
-                            &mut picked,
-                            self.probe.as_ref().filter(|p| p.upstream_id == current_id),
-                            self.models_ui.as_ref().filter(|m| m.upstream_id == current_id),
-                        );
-                    } else {
-                        ui.label(crate::t!("暂无上游", "No upstream yet"));
-                    }
-                    if save_clicked {
-                        self.save_draft();
-                    }
-                    if probe_clicked {
-                        self.start_probe();
-                    }
-                    if fetch_clicked {
-                        self.fetch_models(true);
-                    }
-                    if let Some(model) = picked {
-                        // The list was already drawn with the text as it was,
-                        // so the alias line is added afterwards: the next frame
-                        // shows the model as picked.
-                        self.models_text = toggle_alias(&self.models_text, &model);
-                    }
+                    ui.add_space(10.0);
+                    self.draw_editor(ui, page);
                 });
             });
         });
     }
 
-    /// The single line at the top of the window.
+    /// The header of the window.
     ///
-    /// It carries the state of the listener, the listen settings, the active
-    /// upstream and the global actions - the rest of the window is the
-    /// upstream list and the editor.
+    /// It is made of two rows: the first one names the app and shows whether
+    /// the listener is up, the second one carries the listen settings and the
+    /// global actions. The rest of the window is the upstream list and the
+    /// editor.
     fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
         let (bound, proxy_error) = {
             let st = self.state.status.read();
@@ -1288,97 +1414,114 @@ impl TrayApp {
             !crate::proxy::is_loopback(&self.draft_bind) && !self.draft_bind.trim().is_empty();
         let mut lang_click: Option<Lang> = None;
         let mut save_all = false;
+        let p = palette(ui);
 
-        ui.horizontal(|ui| {
-            // Status dot: green while the listener is up, red otherwise.
-            let (color, tip) = match &bound {
-                Some(addr) => (
-                    egui::Color32::from_rgb(40, 170, 90),
-                    crate::tf!("正在监听 {addr}", "Listening on {addr}", addr = addr),
-                ),
-                None => (
-                    egui::Color32::RED,
-                    crate::t!("未监听（端口被占用？）", "Not listening (port in use?)")
-                        .to_string(),
-                ),
-            };
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 4.0, color);
-            resp.on_hover_text(tip);
-            if let Some(e) = &proxy_error {
-                ui.colored_label(egui::Color32::RED, e);
-            }
+        card(ui, |ui| {
+            // The first row: the name of the app, the state of the listener
+            // and the actions that belong to the whole window.
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(crate::t!("本地 API 转发", "Local API Forwarder"))
+                        .size(17.0)
+                        .strong(),
+                );
+                ui.add_space(2.0);
+                let (color, tip, text) = match &bound {
+                    Some(addr) => (
+                        p.ok,
+                        crate::tf!("正在监听 {addr}", "Listening on {addr}", addr = addr),
+                        crate::t!("运行中", "Running").to_string(),
+                    ),
+                    None => (
+                        p.err,
+                        crate::t!("未监听（端口被占用？）", "Not listening (port in use?)").to_string(),
+                        crate::t!("未监听", "Not listening").to_string(),
+                    ),
+                };
+                pill(ui, text, color).on_hover_text(tip);
+                if let Some(e) = &proxy_error {
+                    ui.colored_label(p.err, e);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cur = crate::i18n::lang();
+                    if ui
+                        .selectable_label(cur == Lang::En, "EN")
+                        .on_hover_text(crate::t!("界面语言", "Interface language"))
+                        .clicked()
+                    {
+                        lang_click = Some(Lang::En);
+                    }
+                    if ui
+                        .selectable_label(cur == Lang::Zh, "中")
+                        .on_hover_text(crate::t!("界面语言", "Interface language"))
+                        .clicked()
+                    {
+                        lang_click = Some(Lang::Zh);
+                    }
+                    if ui
+                        .add(primary_button(crate::t!("保存全部", "Save all")))
+                        .on_hover_text(crate::t!(
+                            "保存监听地址、端口、自启状态和所有上游改动",
+                            "Save the listen address, the port, the autostart state and every upstream change"
+                        ))
+                        .clicked()
+                    {
+                        save_all = true;
+                    }
+                });
+            });
 
-            ui.label(crate::t!("地址", "Addr")).on_hover_text(crate::t!(
-                "监听地址：默认 127.0.0.1，仅本机可访问",
-                "Listen address: 127.0.0.1 by default, reachable from this machine only"
-            ));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.draft_bind)
-                    .id(egui::Id::unique("top.bind"))
-                    .desired_width(130.0)
-                    .hint_text(crate::config::DEFAULT_BIND),
-            );
-            if non_loopback {
-                ui.colored_label(egui::Color32::from_rgb(220, 140, 30), "!")
+            // The second row: the settings of the listener itself.
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(crate::t!("地址", "Addr")).on_hover_text(crate::t!(
+                    "监听地址：默认 127.0.0.1，仅本机可访问",
+                    "Listen address: 127.0.0.1 by default, reachable from this machine only"
+                ));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft_bind)
+                        .id(egui::Id::unique("top.bind"))
+                        .desired_width(140.0)
+                        .hint_text(crate::config::DEFAULT_BIND),
+                );
+                if non_loopback {
+                    ui.colored_label(p.warn, "!")
+                        .on_hover_text(crate::t!(
+                            "注意：监听地址不是回环地址，同一网络内的其他机器也能访问到本转发层（它会自动注入上游 API Key）",
+                            "Note: the listen address is not a loopback address, so other machines on the same network can reach this forwarder (it injects the upstream API key)"
+                        ));
+                }
+
+                ui.label(crate::t!("端口", "Port")).on_hover_text(crate::t!(
+                    "监听端口：APP 只需要指向这个端口",
+                    "Listen port: this is the port your app points at"
+                ));
+                ui.add(egui::DragValue::new(&mut self.draft_port).range(1..=65535));
+
+                ui.checkbox(&mut self.draft_autostart, crate::t!("开机自启", "Start at login"))
                     .on_hover_text(crate::t!(
-                        "注意：监听地址不是回环地址，同一网络内的其他机器也能访问到本转发层（它会自动注入上游 API Key）",
-                        "Note: the listen address is not a loopback address, so other machines on the same network can reach this forwarder (it injects the upstream API key)"
+                        "开机时自动启动这个转发层",
+                        "Start this forwarder automatically when the machine boots"
                     ));
-            }
 
-            ui.label(crate::t!("端口", "Port")).on_hover_text(crate::t!(
-                "监听端口：APP 只需要指向这个端口",
-                "Listen port: this is the port your app points at"
-            ));
-            ui.add(egui::DragValue::new(&mut self.draft_port).range(1..=65535));
-
-            ui.separator();
-            let active_name = self
-                .draft
-                .iter()
-                .find(|u| u.id == self.draft_active_id)
-                .map(|u| u.name.clone())
-                .unwrap_or_else(|| crate::t!("(未选择)", "(none)").to_string());
-            ui.label(egui::RichText::new(active_name).strong().color(egui::Color32::from_rgb(60, 140, 240)))
-                .on_hover_text(crate::t!(
-                    "当前使用的上游（托盘菜单也可以切换）",
-                    "The upstream in use (the tray menu can switch it too)"
-                ));
-
-            ui.separator();
-            ui.checkbox(&mut self.draft_autostart, crate::t!("开机自启", "Start at login"))
-                .on_hover_text(crate::t!(
-                    "开机时自动启动这个转发层",
-                    "Start this forwarder automatically when the machine boots"
-                ));
-            if ui
-                .button(crate::t!("保存全部", "Save all"))
-                .on_hover_text(crate::t!(
-                    "保存监听地址、端口、自启状态和所有上游改动",
-                    "Save the listen address, the port, the autostart state and every upstream change"
-                ))
-                .clicked()
-            {
-                save_all = true;
-            }
-
-            ui.separator();
-            let cur = crate::i18n::lang();
-            if ui
-                .selectable_label(cur == Lang::Zh, "中")
-                .on_hover_text(crate::t!("界面语言", "Interface language"))
-                .clicked()
-            {
-                lang_click = Some(Lang::Zh);
-            }
-            if ui
-                .selectable_label(cur == Lang::En, "EN")
-                .on_hover_text(crate::t!("界面语言", "Interface language"))
-                .clicked()
-            {
-                lang_click = Some(Lang::En);
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let active_name = self
+                        .draft
+                        .iter()
+                        .find(|u| u.id == self.draft_active_id)
+                        .map(|u| u.name.clone())
+                        .unwrap_or_else(|| crate::t!("(未选择)", "(none)").to_string());
+                    pill(
+                        ui,
+                        crate::tf!("当前：{name}", "Active: {name}", name = active_name),
+                        p.accent,
+                    )
+                    .on_hover_text(crate::t!(
+                        "当前使用的上游（托盘菜单也可以切换）",
+                        "The upstream in use (the tray menu can switch it too)"
+                    ));
+                });
+            });
         });
 
         if let Some(lang) = lang_click {
@@ -1402,86 +1545,114 @@ impl TrayApp {
         let mut delete = false;
         let mut activate = false;
         let mut pick: Option<usize> = None;
+        let p = palette(ui);
 
-        ui.vertical(|ui| {
-            ui.set_width(210.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .button(crate::t!("＋ 新增", "+ Add"))
-                    .on_hover_text(crate::t!(
-                        "按所选模板新增一个上游",
-                        "Add an upstream from the selected template"
-                    ))
-                    .clicked()
-                {
-                    add_clicked = true;
-                }
-                egui::ComboBox::from_id_salt("preset")
-                    .selected_text(preset_name(preset, crate::i18n::lang()))
-                    .show_ui(ui, |ui| {
-                        for i in 0..PRESETS.len() {
-                            ui.selectable_value(
-                                &mut preset,
-                                i,
-                                preset_name(i, crate::i18n::lang()),
-                            );
-                        }
-                    })
-                    .response
-                    .on_hover_text(crate::t!(
-                        "新增时使用的模板",
-                        "The template used when adding"
-                    ));
-            });
-
-            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                for i in 0..self.draft.len() {
-                    let name = self.draft[i].name.clone();
-                    let url = self.draft[i].base_url.clone();
-                    let is_active = self.draft[i].id == self.draft_active_id;
-                    let text = egui::RichText::new(name).color(if is_active {
-                        egui::Color32::from_rgb(60, 140, 240)
-                    } else {
-                        egui::Color32::GRAY
+        // The list gets a fixed width: a card always fills the whole width of
+        // its column, so without this the editor next to it would be squeezed
+        // down to nothing.
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(
+            egui::vec2(SIDEBAR_WIDTH, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(crate::t!("上游", "Upstreams")).size(13.0).strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(quiet_button(crate::t!("＋ 新增", "+ Add")))
+                                .on_hover_text(crate::t!(
+                                    "按所选模板新增一个上游",
+                                    "Add an upstream from the selected template"
+                                ))
+                                .clicked()
+                            {
+                                add_clicked = true;
+                            }
+                        });
                     });
-                    let resp = ui.selectable_label(self.selected == i, text);
-                    let resp = if is_active {
-                        resp.on_hover_text(crate::tf!(
-                            "当前使用的上游\n{url}",
-                            "The upstream in use\n{url}",
-                            url = url
-                        ))
-                    } else {
-                        resp.on_hover_text(url)
-                    };
-                    if resp.clicked() {
-                        pick = Some(i);
-                    }
-                }
-            });
+                    ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                if ui.button("↑").on_hover_text(crate::t!("上移", "Move up")).clicked() {
-                    move_up = true;
-                }
-                if ui.button("↓").on_hover_text(crate::t!("下移", "Move down")).clicked() {
-                    move_down = true;
-                }
-                if ui.button("×").on_hover_text(crate::t!("删除", "Delete")).clicked() {
-                    delete = true;
-                }
-            });
-            if ui
-                .button(crate::t!("设为当前", "Use as active"))
-                .on_hover_text(crate::t!(
-                    "把选中的上游设为当前使用，并立即保存",
-                    "Make the selected upstream the active one and save it right away"
-                ))
-                .clicked()
-            {
-                activate = true;
-            }
-        });
+                    egui::ComboBox::from_id_salt("preset")
+                        .selected_text(preset_name(preset, crate::i18n::lang()))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for i in 0..PRESETS.len() {
+                                ui.selectable_value(
+                                    &mut preset,
+                                    i,
+                                    preset_name(i, crate::i18n::lang()),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_text(crate::t!(
+                            "新增时使用的模板",
+                            "The template used when adding"
+                        ));
+
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(340.0)
+                        .auto_shrink(egui::Vec2b::new(false, true))
+                        .show(ui, |ui| {
+                            for i in 0..self.draft.len() {
+                                let resp = upstream_row(
+                                    ui,
+                                    &self.draft[i].name,
+                                    &self.draft[i].base_url,
+                                    self.draft[i].id == self.draft_active_id,
+                                    self.selected == i,
+                                    &p,
+                                );
+                                if resp.clicked() {
+                                    pick = Some(i);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(quiet_button("↑"))
+                            .on_hover_text(crate::t!("上移", "Move up"))
+                            .clicked()
+                        {
+                            move_up = true;
+                        }
+                        if ui
+                            .add(quiet_button("↓"))
+                            .on_hover_text(crate::t!("下移", "Move down"))
+                            .clicked()
+                        {
+                            move_down = true;
+                        }
+                        if ui
+                            .add(quiet_button("×"))
+                            .on_hover_text(crate::t!("删除", "Delete"))
+                            .clicked()
+                        {
+                            delete = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if ui
+                        .add(primary_button(crate::t!("设为当前", "Use as active")))
+                        .on_hover_text(crate::t!(
+                            "把选中的上游设为当前使用，并立即保存",
+                            "Make the selected upstream the active one and save it right away"
+                        ))
+                        .clicked()
+                    {
+                        activate = true;
+                    }
+                });
+            },
+        );
 
         self.preset_idx = preset;
         if let Some(i) = pick {
@@ -1538,6 +1709,116 @@ impl TrayApp {
                 }
             }
         }
+    }
+
+    /// The editor of the upstream that is selected.
+    ///
+    /// It takes the whole rest of the window. A card that only holds the
+    /// fields would be as wide as the fields are, and the right hand side of
+    /// the window would stay empty - the wider the upstream list grows, the
+    /// more space the editor deserves.
+    fn draw_editor(&mut self, ui: &mut egui::Ui, page: PageRoom) {
+        let width = ui.available_width();
+        let height = ui.available_height();
+        let mut save_clicked = false;
+        let mut probe_clicked = false;
+        let mut fetch_clicked = false;
+        let mut picked: Option<String> = None;
+        let selected = self.selected;
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                if let Some(u) = self.draft.get_mut(selected) {
+                    let current_id = u.id.clone();
+                    editor_panel(
+                        ui,
+                        u,
+                        &mut self.headers_text,
+                        &mut self.models_text,
+                        &mut self.show_key,
+                        self.draft_port,
+                        &mut save_clicked,
+                        &mut probe_clicked,
+                        &mut fetch_clicked,
+                        &mut picked,
+                        self.probe.as_ref().filter(|p| p.upstream_id == current_id),
+                        self.models_ui.as_ref().filter(|m| m.upstream_id == current_id),
+                        page,
+                        &mut self.model_room,
+                    );
+                } else {
+                    ui.label(crate::t!("暂无上游", "No upstream yet"));
+                }
+            },
+        );
+
+        if save_clicked {
+            self.save_draft();
+        }
+        if probe_clicked {
+            self.start_probe();
+        }
+        if fetch_clicked {
+            self.fetch_models(true);
+        }
+        if let Some(model) = picked {
+            // The list was already drawn with the text as it was, so the alias
+            // line is added afterwards: the next frame shows the model as
+            // picked.
+            self.models_text = toggle_alias(&self.models_text, &model);
+        }
+    }
+}
+
+/// The width of a field that fills the column it stands in.
+///
+/// The editor column is as wide as the rest of the window, so the fields take
+/// the room that is left after the label column instead of a fixed width.
+fn fill_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() - 4.0).max(120.0)
+}
+
+/// The height of the model list.
+///
+/// The list grows with the number of models and stops at the room that is
+/// left below it, so a long list fills the window instead of standing in a
+/// small box with empty space around it.
+fn model_list_height(models: usize, room: f32) -> f32 {
+    (models as f32 * 22.0 + 10.0).min(room)
+}
+
+/// The room that is left on the page.
+///
+/// The window is one page that scrolls, and the model list may not grow with
+/// the scroll: a list that gets taller every time the page is scrolled down
+/// would make the page longer and longer. The room is therefore measured from
+/// the top of the page, which moves together with the content.
+#[derive(Clone, Copy)]
+struct PageRoom {
+    /// The y of the top of the page, in the same coordinates as the cursor.
+    top: f32,
+    /// The height of the visible part of the page.
+    height: f32,
+    /// The y of the bottom of the window.
+    bottom: f32,
+}
+
+impl PageRoom {
+    /// The room that is left below `cursor_y` on the page.
+    ///
+    /// The page is scrolled under the window, so the space below the list in
+    /// the window is not the space that is left on the page: the part of the
+    /// page that was scrolled out of the window has to be taken off again.
+    /// That is what makes the room the same however far the page is scrolled.
+    fn under(&self, cursor_y: f32) -> f32 {
+        // The space below the list, measured in the window.
+        let below = self.bottom - cursor_y;
+        // How far the page was scrolled: the top of the page sits that much
+        // above the top of the window.
+        let scrolled_out = (self.bottom - self.height) - self.top;
+        (below - scrolled_out - 24.0).max(90.0)
     }
 }
 
@@ -1598,12 +1879,85 @@ fn probe_tooltip(outcome: &crate::probe::ProbeOutcome) -> String {
     lines.join("\n")
 }
 
+/// One upstream in the list on the left.
+///
+/// The entry shows the name and the URL on two lines. The upstream that is in
+/// use gets a coloured dot, the one that is being edited gets a tinted ground
+/// and a bar on its left.
+fn upstream_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    url: &str,
+    is_active: bool,
+    is_selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let height = 46.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let ground = if is_selected {
+        p.card_selected
+    } else if resp.hovered() {
+        p.card_hover
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if ground != egui::Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(8), ground);
+    }
+    if is_selected {
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + 1.0, rect.min.y + 7.0),
+            egui::vec2(3.0, height - 14.0),
+        );
+        ui.painter()
+            .rect_filled(bar, egui::CornerRadius::same(2), p.accent);
+    }
+
+    // The dot of the upstream that is in use.
+    ui.painter().circle_filled(
+        egui::pos2(rect.min.x + 16.0, rect.min.y + 15.0),
+        4.0,
+        if is_active {
+            p.ok
+        } else {
+            p.border
+        },
+    );
+    // The name and the address of the upstream.
+    ui.painter().text(
+        egui::pos2(rect.min.x + 26.0, rect.min.y + 8.0),
+        egui::Align2::LEFT_CENTER,
+        shorten(name, 20),
+        egui::FontId::proportional(13.0),
+        if is_active {
+            ui.visuals().text_color()
+        } else {
+            p.muted
+        },
+    );
+    ui.painter().text(
+        egui::pos2(rect.min.x + 26.0, rect.min.y + 29.0),
+        egui::Align2::LEFT_CENTER,
+        shorten(url, 26),
+        egui::FontId::proportional(10.5),
+        p.muted,
+    );
+    resp
+}
+
 /// The editor for a single upstream.
 ///
 /// The fields are the only way to change an upstream, so they must be laid out
-/// as a column: a group frame inherits the layout of the row it sits in, and
+/// as a column: a card inherits the layout of the row it sits in, and
 /// without the vertical wrapper the fields would be placed next to each other
 /// and run off the right edge of the window.
+///
+/// The fields are grouped into three sections - connection, request and
+/// models - so the editor stays readable even with a lot of settings.
 ///
 /// Every explanation is a hover tooltip; the panel itself only shows labels,
 /// fields and buttons.
@@ -1620,13 +1974,25 @@ fn editor_panel(
     picked: &mut Option<String>,
     probe_view: Option<&ProbeUi>,
     models_view: Option<&ModelsUi>,
+    page: PageRoom,
+    model_room: &mut f32,
 ) {
     let name = u.name.clone();
     let base_url = u.base_url.clone();
+    let p = palette(ui);
+    // A model with an alias line of its own is picked. A line counts as "this
+    // model" when its right hand side names the model (that is how a generated
+    // alias is written) or when its left hand side is the model itself.
+    let chosen: Vec<String> = text_to_kv(models_text)
+        .iter()
+        .flat_map(|(k, v)| [k.clone(), v.clone()])
+        .collect();
     ui.vertical(|ui| {
-        egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+        card(ui, |ui| {
+            // The header of the editor: the name of the upstream and the two
+            // actions that belong to it alone.
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(name).strong());
+                ui.label(egui::RichText::new(&name).size(14.0).strong());
                 ui.button("?").on_hover_text(crate::tf!(
                     "本地调用示例：curl http://127.0.0.1:{port}/v1/chat/completions -d '{{\"model\":\"...\",\"messages\":[]}}'\n改完点右侧的「保存此上游」即可生效",
                     "Local call example: curl http://127.0.0.1:{port}/v1/chat/completions -d '{{\"model\":\"...\",\"messages\":[]}}'\nPress \"Save this upstream\" on the right to apply your changes",
@@ -1634,7 +2000,7 @@ fn editor_panel(
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(egui::RichText::new(crate::t!("保存此上游", "Save this upstream")).strong())
+                        .add(primary_button(crate::t!("保存此上游", "Save this upstream")))
                         .on_hover_text(crate::t!(
                             "保存这个上游的改动",
                             "Save the changes of this upstream"
@@ -1646,7 +2012,7 @@ fn editor_panel(
                     let running = probe_view.map(|p| p.running).unwrap_or(false);
                     let response = ui.add_enabled(
                         !running,
-                        egui::Button::new(crate::t!("测试", "Test")).min_size(egui::vec2(56.0, 0.0)),
+                        quiet_button(crate::t!("测试", "Test")).min_size(egui::vec2(56.0, 0.0)),
                     );
                     let clicked = response
                         .on_hover_text(&crate::tf!(
@@ -1664,167 +2030,211 @@ fn editor_panel(
             if let Some(probe) = probe_view {
                 ui.horizontal(|ui| {
                     if probe.running {
-                        ui.colored_label(egui::Color32::GRAY, crate::t!("测试中…", "Testing..."));
+                        ui.colored_label(p.muted, crate::t!("测试中…", "Testing..."));
                     } else if let Some(outcome) = &probe.outcome {
                         let (text, color) = probe_summary(outcome);
-                        ui.colored_label(color, text).on_hover_text(probe_tooltip(outcome));
+                        pill(ui, text, color).on_hover_text(probe_tooltip(outcome));
                     }
                 });
             }
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("名称", "Name")).on_hover_text(crate::t!(
+
+            ui.add_space(4.0);
+            ui.separator();
+
+            section_title(ui, crate::t!("连接", "Connection"));
+            field_row(
+                ui,
+                crate::t!("名称", "Name"),
+                crate::t!(
                     "上游名称，显示在列表和托盘菜单里",
                     "The name shown in the list and in the tray menu"
-                ));
-                ui.add(
-                    egui::TextEdit::singleline(&mut u.name)
-                        .id(egui::Id::unique("editor.name"))
-                        .desired_width(300.0),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("Base URL").on_hover_text(crate::t!(
+                ),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut u.name)
+                            .id(egui::Id::unique("editor.name"))
+                            .desired_width(fill_width(ui)),
+                    );
+                },
+            );
+            field_row(
+                ui,
+                "Base URL",
+                crate::t!(
                     "上游的 OpenAI 兼容接口地址，通常以 /v1 结尾",
                     "The OpenAI-compatible endpoint of the upstream, usually ending in /v1"
-                ));
-                ui.add(
-                    egui::TextEdit::singleline(&mut u.base_url)
-                        .id(egui::Id::unique("editor.base_url"))
-                        .desired_width(300.0)
-                        .hint_text("http://127.0.0.1:4000/v1"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("API Key").on_hover_text(crate::t!(
+                ),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut u.base_url)
+                            .id(egui::Id::unique("editor.base_url"))
+                            .desired_width(fill_width(ui))
+                            .hint_text("http://127.0.0.1:4000/v1"),
+                    );
+                },
+            );
+            field_row(
+                ui,
+                "API Key",
+                crate::t!(
                     "保存时用本机 DPAPI 加密落盘；右边的按钮可以切换明文显示",
                     "Encrypted with DPAPI on this machine when saved; the button on the right toggles plain text"
-                ));
-                ui.add(
-                    egui::TextEdit::singleline(&mut u.api_key)
-                        .id(egui::Id::unique("editor.api_key"))
-                        .password(!*show_key)
-                        .desired_width(300.0)
-                        .hint_text("sk-..."),
-                );
-                if ui
-                    .button(if *show_key {
-                        crate::t!("隐藏", "Hide")
-                    } else {
-                        crate::t!("显示", "Show")
-                    })
-                    .clicked()
-                {
-                    *show_key = !*show_key;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("鉴权头", "Auth header")).on_hover_text(crate::t!(
+                ),
+                |ui| {
+                    // The button next to the field keeps its own room.
+                    ui.add(
+                        egui::TextEdit::singleline(&mut u.api_key)
+                            .id(egui::Id::unique("editor.api_key"))
+                            .password(!*show_key)
+                            .desired_width((fill_width(ui) - 70.0).max(120.0))
+                            .hint_text("sk-..."),
+                    );
+                    if ui
+                        .add(quiet_button(if *show_key {
+                            crate::t!("隐藏", "Hide")
+                        } else {
+                            crate::t!("显示", "Show")
+                        }))
+                        .clicked()
+                    {
+                        *show_key = !*show_key;
+                    }
+                },
+            );
+
+            ui.add_space(4.0);
+            ui.separator();
+
+            section_title(ui, crate::t!("请求", "Request"));
+            field_row(
+                ui,
+                crate::t!("鉴权头", "Auth header"),
+                crate::t!(
                     "注入上游 API Key 的请求头字段名",
                     "The header field the upstream API key is injected into"
-                ));
-                ui.add(egui::TextEdit::singleline(&mut u.auth_header).desired_width(110.0));
-                ui.label(crate::t!("前缀", "Prefix")).on_hover_text(crate::t!(
-                    "鉴权值的前缀，通常是 \"Bearer \"",
-                    "The prefix of the auth value, usually \"Bearer \""
-                ));
-                ui.add(egui::TextEdit::singleline(&mut u.auth_prefix).desired_width(90.0));
-                ui.label(crate::t!("超时(s)", "Timeout (s)")).on_hover_text(crate::t!(
-                    "上游请求的超时秒数，0 表示不限制",
-                    "Upstream request timeout in seconds; 0 means no limit"
-                ));
-                ui.add(egui::DragValue::new(&mut u.timeout_secs).range(0..=3600));
-            });
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("请求头", "Headers")).on_hover_text(crate::t!(
+                ),
+                |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut u.auth_header).desired_width(110.0));
+                    ui.label(crate::t!("前缀", "Prefix")).on_hover_text(crate::t!(
+                        "鉴权值的前缀，通常是 \"Bearer \"",
+                        "The prefix of the auth value, usually \"Bearer \""
+                    ));
+                    ui.add(egui::TextEdit::singleline(&mut u.auth_prefix).desired_width(90.0));
+                    ui.label(crate::t!("超时(s)", "Timeout (s)")).on_hover_text(crate::t!(
+                        "上游请求的超时秒数，0 表示不限制",
+                        "Upstream request timeout in seconds; 0 means no limit"
+                    ));
+                    ui.add(egui::DragValue::new(&mut u.timeout_secs).range(0..=3600));
+                },
+            );
+            field_row(
+                ui,
+                crate::t!("请求头", "Headers"),
+                crate::t!(
                     "额外请求头，每行 Key=Value，可选",
                     "Extra request headers, one Key=Value per line, optional"
-                ));
-                ui.add(
-                    egui::TextEdit::multiline(headers_text)
-                        .id(egui::Id::unique("editor.headers"))
-                        .desired_rows(2)
-                        .desired_width(360.0),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("模型别名", "Aliases")).on_hover_text(crate::t!(
+                ),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(headers_text)
+                            .id(egui::Id::unique("editor.headers"))
+                            .desired_rows(2)
+                            .desired_width(fill_width(ui)),
+                    );
+                },
+            );
+
+            ui.add_space(4.0);
+            ui.separator();
+
+            section_title(ui, crate::t!("模型", "Models"));
+            field_row(
+                ui,
+                crate::t!("模型别名", "Aliases"),
+                crate::t!(
                     "模型别名，每行 统一名=上游真实名，可选；响应里的 model 会反向改回",
                     "Model aliases, one alias=real-name per line, optional; the response model is rewritten back"
-                ));
-                ui.add(
-                    egui::TextEdit::multiline(models_text)
-                        .id(egui::Id::unique("editor.models"))
-                        .desired_rows(2)
-                        .desired_width(360.0),
-                );
-            });
+                ),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(models_text)
+                            .id(egui::Id::unique("editor.models"))
+                            .desired_rows(2)
+                            .desired_width(fill_width(ui)),
+                    );
+                },
+            );
+            field_row(
+                ui,
+                crate::t!("模型列表", "Models"),
+                crate::t!(
+                    "向上游要一份模型列表（GET /models）。点一个模型就把它的别名写进上面的「模型别名」，再点一次取消；没选中的模型照旧原样转发",
+                    "Fetches the model list of the upstream (GET /models). Click a model to write its alias into the alias field above, click again to drop it; a model that is not picked is passed through unchanged"
+                ),
+                |ui| {
+                    let running = models_view.map(|m| m.running).unwrap_or(false);
+                    let response = ui.add_enabled(
+                        !running,
+                        quiet_button(crate::t!("获取模型", "Fetch models"))
+                            .min_size(egui::vec2(88.0, 0.0)),
+                    );
+                    if response
+                        .on_hover_text(&crate::tf!(
+                            "发一个 GET {base_url}/models，取回这个上游可用的模型列表",
+                            "Send a GET {base_url}/models and read the models this upstream offers",
+                            base_url = base_url
+                        ))
+                        .clicked()
+                    {
+                        *fetch_clicked = true;
+                    }
+                    match models_view {
+                        Some(m) if m.running => {
+                            ui.colored_label(p.muted, crate::t!("获取中…", "Fetching..."));
+                        }
+                        Some(m) => {
+                            if let Some(error) = &m.error {
+                                ui.colored_label(p.err, error);
+                            } else if m.models.is_empty() {
+                                ui.colored_label(
+                                    p.warn,
+                                    crate::t!("上游没有列出模型", "The upstream listed no model"),
+                                );
+                            } else {
+                                ui.label(crate::tf!(
+                                    "{count} 个模型，点一下选中",
+                                    "{count} models, click to pick",
+                                    count = m.models.len()
+                                ));
+                            }
+                        }
+                        None => {
+                            ui.colored_label(
+                                p.muted,
+                                crate::t!("还没有获取过模型列表", "No model list was fetched yet"),
+                            );
+                        }
+                    }
+                },
+            );
+
             // The model list of this upstream, read from the upstream itself.
             // A picked model only adds its alias line; a model that is not
             // picked is passed through unchanged.
-            // A line counts as "this model" when its right hand side names the
-            // model (that is how a generated alias is written) or when its left
-            // hand side is the model itself.
-            let chosen: Vec<String> = text_to_kv(models_text)
-                .iter()
-                .flat_map(|(k, v)| [k.clone(), v.clone()])
-                .collect();
-            ui.horizontal(|ui| {
-                ui.label(crate::t!("模型列表", "Models")).on_hover_text(crate::t!(
-                    "向上游要一份模型列表（GET /models）。点一个模型就把它的别名写进上面的「模型别名」，再点一次取消；没选中的模型照旧原样转发",
-                    "Fetches the model list of the upstream (GET /models). Click a model to write its alias into the alias field above, click again to drop it; a model that is not picked is passed through unchanged"
-                ));
-                let running = models_view.map(|m| m.running).unwrap_or(false);
-                let response = ui.add_enabled(
-                    !running,
-                    egui::Button::new(crate::t!("获取模型", "Fetch models"))
-                        .min_size(egui::vec2(88.0, 0.0)),
-                );
-                if response
-                    .on_hover_text(&crate::tf!(
-                        "发一个 GET {base_url}/models，取回这个上游可用的模型列表",
-                        "Send a GET {base_url}/models and read the models this upstream offers",
-                        base_url = base_url
-                    ))
-                    .clicked()
-                {
-                    *fetch_clicked = true;
-                }
-                match models_view {
-                    Some(m) if m.running => {
-                        ui.colored_label(egui::Color32::GRAY, crate::t!("获取中…", "Fetching..."));
-                    }
-                    Some(m) => {
-                        if let Some(error) = &m.error {
-                            ui.colored_label(egui::Color32::RED, error);
-                        } else if m.models.is_empty() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(220, 150, 40),
-                                crate::t!("上游没有列出模型", "The upstream listed no model"),
-                            );
-                        } else {
-                            ui.label(crate::tf!(
-                                "{count} 个模型，点一下选中",
-                                "{count} models, click to pick",
-                                count = m.models.len()
-                            ));
-                        }
-                    }
-                    None => {
-                        ui.colored_label(
-                            egui::Color32::GRAY,
-                            crate::t!("还没有获取过模型列表", "No model list was fetched yet"),
-                        );
-                    }
-                }
-            });
             if let Some(list) = models_view.filter(|m| m.error.is_none() && !m.models.is_empty()) {
+                ui.add_space(2.0);
+                // The list grows with the number of models and takes the room
+                // that is left below it on the page, so a long list does not
+                // leave an empty stripe in the window.
+                let room = page.under(ui.cursor().min.y);
+                *model_room = room;
+                let wanted = model_list_height(list.models.len(), room);
                 egui::ScrollArea::vertical()
                     .id_salt("editor.model_list")
-                    .max_height(150.0)
+                    .max_height(wanted)
                     .auto_shrink(egui::Vec2b::new(false, true))
                     .show(ui, |ui| {
                         for model in &list.models {
-                            // A model with an alias line of its own is picked.
                             let mut checked = chosen.iter().any(|k| k == model);
                             if ui.checkbox(&mut checked, model.as_str()).changed() {
                                 *picked = Some(model.clone());
@@ -1922,6 +2332,7 @@ mod tests {
             pending_restore: false,
             open_requested: Arc::new(AtomicBool::new(false)),
             models_ui: None,
+            model_room: 0.0,
         }
     }
 
@@ -1934,11 +2345,14 @@ mod tests {
     #[test]
     fn upstream_editor_is_visible_and_editable() {
         let mut app = headless_app();
-        let ctx = egui::Context::default();
 
         // The window must be large enough for the whole editor: at the old
         // 860x620 size the fields were pushed out of view.
         for size in [(980.0, 720.0), (860.0, 620.0)] {
+            // Every size gets its own context: a context that already knows a
+            // bigger window keeps the sizes of that window in its widget
+            // registry, and the fields would be measured with the old width.
+            let ctx = egui::Context::default();
             let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(size.0, size.1));
             let mut input = egui::RawInput::default();
             input.screen_rect = Some(screen);
@@ -1991,6 +2405,9 @@ mod tests {
             }
         }
 
+        // The typing below happens in its own context: it needs the memory of
+        // the window to know which field has the focus.
+        let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
         let base_id = egui::Id::unique("editor.base_url");
         let key_id = egui::Id::unique("editor.api_key");
@@ -2486,6 +2903,196 @@ mod tests {
         assert!(
             models.max.y < screen.max.y - 150.0,
             "the editor still fills the window: {models:?}"
+        );
+    }
+
+    /// The editor must take the whole right hand side of the window.
+    ///
+    /// Bug report: "the right hand side of the editor is not filled, there is a
+    /// lot of empty space". A card that only holds the fields is as wide as the
+    /// fields are, so the fields have to stretch to the edge of the window.
+    #[test]
+    fn the_editor_fills_the_right_hand_side() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+
+        let name = ctx
+            .read_response(egui::Id::unique("editor.name"))
+            .expect("the name field must be rendered")
+            .rect;
+        let headers = ctx
+            .read_response(egui::Id::unique("editor.headers"))
+            .expect("the headers field must be rendered")
+            .rect;
+
+        // The fields reach the right edge of the window.
+        assert!(
+            name.max.x >= screen.max.x - 30.0,
+            "the editor does not reach the right edge: {name:?}"
+        );
+        // The right hand side of the window is not empty any more.
+        assert!(
+            name.width() > 400.0,
+            "the field stays narrow and leaves the window empty: {name:?}"
+        );
+        // The wide fields share the same right edge.
+        assert!(
+            (headers.max.x - name.max.x).abs() < 12.0,
+            "the fields are not lined up: {name:?} {headers:?}"
+        );
+    }
+
+    /// A long model list must use the room that is left in the window.
+    #[test]
+    fn a_long_model_list_grows_into_the_free_room() {
+        // A list with a few models stays as high as the models are.
+        assert!(model_list_height(2, 260.0) < 100.0);
+        // A long list takes the whole room that is left below it.
+        assert_eq!(model_list_height(30, 260.0), 260.0);
+        // And never more than the room.
+        assert_eq!(model_list_height(200, 120.0), 120.0);
+    }
+
+    /// The room below the model list is measured from the top of the page.
+    ///
+    /// The page scrolls, so the content and the top of the page move together:
+    /// the room that is left below the list stays the same however far the page
+    /// is scrolled. A room that is measured from the bottom of the window
+    /// would grow with every scroll and the page would never end.
+    #[test]
+    fn the_room_is_the_same_wherever_the_page_is_scrolled() {
+        // A window of 700 pixels, the model list 438 pixels below the top of
+        // the page.
+        let page = PageRoom {
+            top: 0.0,
+            height: 700.0,
+            bottom: 700.0,
+        };
+        let room = page.under(438.0);
+        // The room must not be clamped here: a clamped room would hide a room
+        // that is measured in the wrong coordinates.
+        assert!(
+            room > 90.0,
+            "the room is clamped, so this test proves nothing: {room}"
+        );
+        // The page was scrolled down by 120: the content moved up by 120 and
+        // the top of the page moved up with it, the window stayed where it is.
+        let scrolled = PageRoom {
+            top: 0.0 - 120.0,
+            height: 700.0,
+            bottom: 700.0,
+        };
+        assert_eq!(scrolled.under(438.0 - 120.0), room);
+        // The room is never negative: a list always has some space.
+        assert!(page.under(10_000.0) >= 90.0);
+    }
+
+    /// The model list must not grow while the page is scrolled.
+    ///
+    /// The page is drawn in a scrolled state here, so the room that is left
+    /// below the model list has to stay the same - otherwise the list grows
+    /// with every scroll and the page gets longer and longer.
+    #[test]
+    fn the_model_list_does_not_grow_while_the_page_is_scrolled() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        // A window that is tall enough for the room below the list to be
+        // bigger than the minimum: in a short window the room is clamped and
+        // every scroll would look the same.
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 700.0));
+        app.models_ui = Some(ModelsUi {
+            upstream_id: app.draft[0].id.clone(),
+            running: false,
+            models: (0..30).map(|i| format!("model-{i:02}")).collect(),
+            error: None,
+        });
+
+        let render = |app: &mut TrayApp, ctx: &egui::Context, scroll: f32| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.time = Some(0.0);
+            input.predicted_dt = 0.05;
+            ctx.run_ui(input, |ui| app.draw_page(ui, scroll)).textures_delta.clear();
+        };
+
+        render(&mut app, &ctx, 0.0);
+        let room_before = app.model_room;
+        let name_before = ctx
+            .read_response(egui::Id::unique("editor.name"))
+            .expect("the name field must be rendered")
+            .rect;
+        assert!(
+            room_before > 90.0,
+            "the room is clamped, so this test proves nothing: {room_before}"
+        );
+
+        // Draw the page scrolled down by 120 pixels. The first frame only
+        // remembers the new scroll position, the second one uses it.
+        render(&mut app, &ctx, 120.0);
+        render(&mut app, &ctx, 120.0);
+
+        let name_after = ctx
+            .read_response(egui::Id::unique("editor.name"))
+            .expect("the name field must be rendered")
+            .rect;
+        assert!(
+            name_after.max.y < name_before.max.y - 10.0,
+            "the page did not scroll, so this test proves nothing: {name_before:?} {name_after:?}"
+        );
+        assert!(
+            (app.model_room - room_before).abs() < 0.5,
+            "the room below the model list must not change when the page is scrolled: \
+             {room_before} -> {}",
+            app.model_room
+        );
+    }
+
+    /// The layout of the beautified window: the upstream list keeps a column
+    /// of its own on the left and the editor sits next to it, with its fields
+    /// stacked one under the other and lined up on the same label column.
+    #[test]
+    fn the_sidebar_and_the_editor_do_not_overlap() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(980.0, 720.0));
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        ctx.run_ui(input, |ui| app.draw_ui(ui)).textures_delta.clear();
+
+        let rect_of = |id: &str| {
+            ctx.read_response(egui::Id::unique(id))
+                .unwrap_or_else(|| panic!("the {id} field must be rendered"))
+                .rect
+        };
+        let name = rect_of("editor.name");
+        let base_url = rect_of("editor.base_url");
+        let api_key = rect_of("editor.api_key");
+
+        // The editor starts right of the fixed sidebar column.
+        assert!(
+            name.min.x >= SIDEBAR_WIDTH,
+            "the editor runs into the sidebar: {name:?}"
+        );
+
+        // The fields are stacked, never side by side.
+        assert!(
+            base_url.min.y >= name.max.y - 1.0,
+            "the base url sits next to the name: {name:?} {base_url:?}"
+        );
+        assert!(
+            api_key.min.y >= base_url.max.y - 1.0,
+            "the api key sits next to the base url: {base_url:?} {api_key:?}"
+        );
+
+        // All of them start on the same label column.
+        assert!(
+            (name.min.x - base_url.min.x).abs() < 1.0
+                && (base_url.min.x - api_key.min.x).abs() < 1.0,
+            "the fields are not aligned: {name:?} {base_url:?} {api_key:?}"
         );
     }
 
