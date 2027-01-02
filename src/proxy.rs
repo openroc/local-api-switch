@@ -4,10 +4,14 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
-use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::header::{
+    HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS,
+    ACCESS_CONTROL_REQUEST_METHOD, CONTENT_LENGTH, CONTENT_TYPE,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Uri};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -223,15 +227,69 @@ const HOP_BY_HOP: &[&str] = &[
     "te", "trailer", "transfer-encoding", "upgrade",
 ];
 
+/// Headers that belong to the browser's own conversation with the forwarder
+/// and must not travel to the upstream.
+const CLIENT_ONLY: &[&str] = &[
+    "origin", "access-control-request-method", "access-control-request-headers",
+];
+
+/// Methods a browser page may use against the forwarder.
+const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+/// How long the browser may remember the answer of the preflight.
+const CORS_MAX_AGE: &str = "86400";
+
+/// Is this the browser's question "may my page talk to you"?
+///
+/// A browser sends such a request before every call that carries headers like
+/// `Content-Type: application/json`. The question belongs to the forwarder:
+/// forwarded to the upstream it would be answered with 405 by most gateways,
+/// and the browser would then refuse the real request.
+fn is_preflight(method: &Method, headers: &hyper::HeaderMap) -> bool {
+    *method == Method::OPTIONS && headers.contains_key(ACCESS_CONTROL_REQUEST_METHOD)
+}
+
+/// The permission for the browser: any page may use the local forwarder.
+///
+/// The forwarder only listens on the loopback address and injects the
+/// credentials of the upstream, so a page in the browser of the user is the
+/// intended client - a native app does not ask at all.
+fn cors_headers(headers: &hyper::HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out: Vec<(HeaderName, HeaderValue)> = Vec::new();
+    out.push((ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")));
+    out.push((ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(CORS_ALLOW_METHODS)));
+    // The headers the browser wants to send are the ones it announced.
+    let requested = headers
+        .get(ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("content-type, authorization");
+    if let Ok(v) = HeaderValue::from_str(requested) {
+        out.push((ACCESS_CONTROL_ALLOW_HEADERS, v));
+    }
+    out.push((ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static(CORS_MAX_AGE)));
+    out
+}
+
+/// Put the permission on an answer that was built by the forwarder itself.
+fn with_cors(mut resp: Response<RespBody>) -> Response<RespBody> {
+    // The answer of the upstream carries the rules of the upstream, not the
+    // ones of the forwarder: the page talks to the forwarder, so the
+    // permission is replaced by ours.
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
+}
+
 fn json_body(status: StatusCode, code: &str, msg: &str) -> Response<RespBody> {
     let payload = serde_json::json!({ "error": { "message": msg, "type": code } });
     let bytes = Bytes::from(payload.to_string());
-    Response::builder()
+    let resp = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
         .header(CONTENT_LENGTH, bytes.len())
         .body(Full::new(bytes).map_err(|never| match never {}).boxed())
-        .unwrap()
+        .unwrap();
+    with_cors(resp)
 }
 
 async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<RespBody> {
@@ -239,6 +297,21 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();
+
+    // The browser asks first whether its page may talk to the forwarder. That
+    // question is answered here and never forwarded: an upstream that answers
+    // a preflight with 405 makes the browser refuse the real request.
+    if is_preflight(req.method(), req.headers()) {
+        let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
+        for (name, value) in cors_headers(req.headers()) {
+            builder = builder.header(name, value);
+        }
+        let resp = builder
+            .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())
+            .unwrap();
+        log_request(&state, &format!("{method} {path} -> 204 (browser preflight)"));
+        return resp;
+    }
 
     if path == "/health" || path == "/_health" {
         let (active, listen) = {
@@ -250,12 +323,13 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
         };
         let payload = serde_json::json!({ "status": "ok", "active": active, "listen": listen });
         let bytes = Bytes::from(payload.to_string());
-        return Response::builder()
+        let resp = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json; charset=utf-8")
             .header(CONTENT_LENGTH, bytes.len())
             .body(Full::new(bytes).map_err(|never| match never {}).boxed())
             .unwrap();
+        return with_cors(resp);
     }
 
     // Snapshot active upstream once per request: switching never disturbs in-flight requests.
@@ -285,7 +359,10 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
         .iter()
         .filter(|(name, _)| {
             let n = name.as_str();
-            !HOP_BY_HOP.contains(&n) && n != "host" && n != CONTENT_LENGTH.as_str()
+            !HOP_BY_HOP.contains(&n)
+                && !CLIENT_ONLY.contains(&n)
+                && n != "host"
+                && n != CONTENT_LENGTH.as_str()
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
@@ -419,7 +496,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
     };
     let status = resp.status();
     log_request(&state, &format!("{} {} {} -> {} ({}B) [{:.2}s]", method, path, upstream.name, status, body_len, started.elapsed().as_secs_f64()));
-    resp
+    with_cors(resp)
 }
 
 fn response_path(path: &str) -> &str {
@@ -597,6 +674,83 @@ mod tests {
         assert!(!is_loopback("0.0.0.0"));
         assert!(!is_loopback("192.168.3.14"));
         assert!(!is_loopback("example.local"));
+    }
+
+    /// The browser asks before it talks: the forwarder has to answer that
+    /// question itself.
+    ///
+    /// Bug report: "cannot connect to the API" from a page in the browser.
+    /// The preflight was forwarded to the upstream, which answered it with 405
+    /// (most gateways do), and the browser refused the real request after it.
+    #[test]
+    fn a_browser_preflight_is_answered_by_the_forwarder() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static("http://localhost:5173"));
+        headers.insert(ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
+        headers.insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static("content-type, authorization"),
+        );
+        assert!(
+            is_preflight(&Method::OPTIONS, &headers),
+            "a preflight must be recognized"
+        );
+        assert!(
+            !is_preflight(&Method::POST, &headers),
+            "a normal request is not a preflight"
+        );
+
+        let cors = cors_headers(&headers);
+        let find = |name: HeaderName| {
+            cors.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_str().unwrap_or_default().to_string())
+        };
+        assert_eq!(
+            find(ACCESS_CONTROL_ALLOW_ORIGIN).as_deref(),
+            Some("*"),
+            "any page may use the local forwarder"
+        );
+        assert!(
+            find(ACCESS_CONTROL_ALLOW_METHODS)
+                .unwrap_or_default()
+                .contains("POST"),
+            "the methods must include POST"
+        );
+        assert_eq!(
+            find(ACCESS_CONTROL_ALLOW_HEADERS).as_deref(),
+            Some("content-type, authorization"),
+            "the headers the page announced must be allowed"
+        );
+    }
+
+    /// Every answer of the forwarder has to carry the permission, otherwise the
+    /// browser hides the answer of the upstream - even a successful one.
+    #[test]
+    fn every_answer_carries_the_permission_for_the_browser() {
+        let resp = json_body(StatusCode::BAD_GATEWAY, "upstream_error", "boom");
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*"),
+            "an error answer must be readable by the page as well"
+        );
+
+        // The rules of the upstream are replaced by ours.
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(ACCESS_CONTROL_ALLOW_ORIGIN, "https://upstream.example")
+            .body(Full::new(Bytes::from_static(b"{}")).map_err(|never| match never {}).boxed())
+            .unwrap();
+        let resp = with_cors(resp);
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*"),
+            "the permission of the upstream must not survive"
+        );
     }
 
     /// Changing the port in the configuration must move the listener.
