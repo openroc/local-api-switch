@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod i18n;
 mod proxy;
 mod tray;
 
@@ -12,12 +13,21 @@ use tokio::sync::watch;
 
 fn main() {
     if let Err(e) = run() {
-        show_fatal("local-api-switch 启动失败", &format!("{e:#}"));
+        show_fatal(
+            &crate::t!("local-api-switch 启动失败", "local-api-switch failed to start"),
+            &format!("{e:#}"),
+        );
         std::process::exit(1);
     }
 }
 
 fn run() -> Result<()> {
+    // The interface language is read before anything else, so even the
+    // "already running" dialog speaks the user's language.
+    if let Some(lang) = config::detect_language() {
+        i18n::set_lang(lang);
+    }
+
     // Only one instance may own the port / the tray icon.
     let _instance = single_instance()?;
 
@@ -36,7 +46,10 @@ fn run() -> Result<()> {
         if let Err(e) = proxy::serve(proxy_state, shutdown_rx).await {
             // The tray program has no console: tell the user instead of
             // failing silently.
-            show_fatal("转发服务异常退出", &format!("{e:#}"));
+            show_fatal(
+                &crate::t!("转发服务异常退出", "The forwarder stopped unexpectedly"),
+                &format!("{e:#}"),
+            );
         }
     });
 
@@ -61,13 +74,20 @@ fn single_instance() -> Result<Option<SingleInstance>> {
             .collect();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
         if handle.is_null() {
-            anyhow::bail!("无法创建单实例互斥体: {}", unsafe { GetLastError() });
+            anyhow::bail!(crate::tf!(
+                "无法创建单实例互斥体: {}",
+                "Cannot create the single-instance mutex: {}",
+                unsafe { GetLastError() }
+            ));
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe { CloseHandle(handle) };
             show_info(
-                "local-api-switch 已在运行",
-                "程序已经在运行，托盘图标位于系统托盘（右下角）。\n如需查看配置，请点击托盘图标或右键菜单里的「设置…」。",
+                &crate::t!("local-api-switch 已在运行", "local-api-switch is already running"),
+                crate::t!(
+                    "程序已经在运行，托盘图标位于系统托盘（右下角）。\n如需查看配置，请点击托盘图标或右键菜单里的「设置…」。",
+                    "The program is already running; its tray icon is in the system tray (bottom right).\nClick the tray icon or use \"Settings...\" in the right-click menu to see the configuration."
+                ),
             );
             std::process::exit(0);
         }

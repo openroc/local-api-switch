@@ -1,4 +1,5 @@
 use crate::config::{set_auto_start, Config, Upstream};
+use crate::i18n::Lang;
 use crate::proxy::ProxyState;
 use anyhow::Result;
 use eframe::egui;
@@ -11,6 +12,7 @@ pub const MENU_SETTINGS: &str = "settings";
 pub const MENU_QUIT: &str = "quit";
 pub const MENU_AUTOSTART: &str = "autostart";
 pub const MENU_PREFIX: &str = "upstream::";
+pub const MENU_LANG_PREFIX: &str = "lang::";
 
 /// Events coming from the tray icon / tray menu.
 ///
@@ -22,11 +24,45 @@ enum UiEvent {
     TrayClick,
 }
 
-const PRESETS: &[(&str, &str, &str, &str)] = &[
-    ("One API", "https://your-one-api-host/v1", "Authorization", "Bearer "),
-    ("AMD (aimlapi)", "https://api.aimlapi.com/v1", "Authorization", "Bearer "),
-    ("OpenAI 兼容通用", "https://api.openai.com/v1", "Authorization", "Bearer "),
+/// Ready-made upstream templates: (Chinese name, English name, base URL,
+/// auth header, auth prefix).
+///
+/// The name is shown in the interface language in use, so both variants are
+/// kept; the URL and the auth settings are language independent.
+const PRESETS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "One API",
+        "One API",
+        "https://your-one-api-host/v1",
+        "Authorization",
+        "Bearer ",
+    ),
+    (
+        "AMD (aimlapi)",
+        "AMD (aimlapi)",
+        "https://api.aimlapi.com/v1",
+        "Authorization",
+        "Bearer ",
+    ),
+    (
+        "OpenAI 兼容通用",
+        "Generic OpenAI-compatible",
+        "https://api.openai.com/v1",
+        "Authorization",
+        "Bearer ",
+    ),
 ];
+
+/// Name of a preset in the given language.
+fn preset_name(index: usize, lang: Lang) -> &'static str {
+    let Some((zh, en, ..)) = PRESETS.get(index.min(PRESETS.len() - 1)) else {
+        return "";
+    };
+    match lang {
+        Lang::Zh => zh,
+        Lang::En => en,
+    }
+}
 
 /// System fonts that cover CJK, in priority order (file name, face index).
 ///
@@ -70,8 +106,9 @@ fn install_cjk_font(ctx: &egui::Context) -> Option<String> {
         if has_cjk {
             return Some(file.to_string());
         }
-        crate::config::log_line(&format!(
-            "字体 {file} 已载入但缺少中文字形，尝试下一个候选字体"
+        crate::config::log_line(&crate::tf!(
+            "字体 {file} 已载入但缺少中文字形，尝试下一个候选字体",
+            "Font {file} was loaded but has no CJK glyphs, trying the next candidate"
         ));
         // Drop the useless font again so it does not pile up in the chain.
         let mut defs = ctx.fonts(|f| f.definitions().clone());
@@ -96,6 +133,7 @@ enum MenuAction {
     SelectUpstream(String),
     OpenSettings,
     ToggleAutostart,
+    SetLang(Lang),
     Quit,
 }
 
@@ -110,12 +148,24 @@ fn parse_menu_action(id: &str) -> Option<MenuAction> {
         }
         return Some(MenuAction::SelectUpstream(upstream_id.to_string()));
     }
+    if let Some(code) = id.strip_prefix(MENU_LANG_PREFIX) {
+        return match code {
+            "zh" => Some(MenuAction::SetLang(Lang::Zh)),
+            "en" => Some(MenuAction::SetLang(Lang::En)),
+            _ => None,
+        };
+    }
     match id {
         MENU_SETTINGS => Some(MenuAction::OpenSettings),
         MENU_AUTOSTART => Some(MenuAction::ToggleAutostart),
         MENU_QUIT => Some(MenuAction::Quit),
         _ => None,
     }
+}
+
+/// Title of the settings window in the current language.
+fn window_title() -> &'static str {
+    crate::t!("API 转发层设置", "API Forwarder Settings")
 }
 
 struct TrayApp {
@@ -206,7 +256,7 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([860.0, 620.0])
-            .with_title("API 转发层设置")
+            .with_title(window_title())
             .with_visible(false)
             .with_taskbar(false),
         ..Default::default()
@@ -214,7 +264,7 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
 
     let slot = ctx_slot.clone();
     eframe::run_native(
-        "API 转发层设置",
+        window_title(),
         options,
         Box::new(move |cc| {
             app.ctx = Some(cc.egui_ctx.clone());
@@ -222,10 +272,14 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
                 *guard = Some(cc.egui_ctx.clone());
             }
             match install_cjk_font(&cc.egui_ctx) {
-                Some(file) => crate::config::log_line(&format!("中文字体已载入: {file}")),
-                None => crate::config::log_line(
+                Some(file) => crate::config::log_line(&crate::tf!(
+                    "中文字体已载入: {file}",
+                    "CJK font loaded: {file}"
+                )),
+                None => crate::config::log_line(crate::t!(
                     "未找到可用的中文字体，界面中的中文可能显示为方块",
-                ),
+                    "No usable CJK font found, Chinese text may show up as boxes"
+                )),
             }
             Ok(Box::new(app))
         }),
@@ -267,9 +321,16 @@ fn make_icon() -> Icon {
 fn build_menu(cfg: &Config) -> Menu {
     let menu = Menu::new();
     if cfg.upstreams.is_empty() {
-        let _ = menu.append(&MenuItem::new("(未配置上游，点「设置」添加)", true, None));
+        let _ = menu.append(&MenuItem::new(
+            crate::t!(
+                "(未配置上游，点「设置」添加)",
+                "(No upstream configured - use \"Settings...\" to add one)"
+            ),
+            true,
+            None,
+        ));
     } else {
-        let submenu = Submenu::new("选择上游", true);
+        let submenu = Submenu::new(crate::t!("选择上游", "Select upstream"), true);
         for u in &cfg.upstreams {
             let item = CheckMenuItem::builder()
                 .id(MenuId::new(format!("{}{}", MENU_PREFIX, u.id)))
@@ -280,14 +341,37 @@ fn build_menu(cfg: &Config) -> Menu {
         }
         let _ = menu.append(&submenu);
     }
-    let _ = menu.append(&MenuItem::with_id(MENU_SETTINGS, "设置…", true, None));
+    let _ = menu.append(&MenuItem::with_id(
+        MENU_SETTINGS,
+        crate::t!("设置…", "Settings..."),
+        true,
+        None,
+    ));
     let autostart = CheckMenuItem::builder()
         .id(MenuId::new(MENU_AUTOSTART))
-        .text("开机自启")
+        .text(crate::t!("开机自启", "Start at login"))
         .checked(cfg.auto_start)
         .build();
     let _ = menu.append(&autostart);
-    let _ = menu.append(&MenuItem::with_id(MENU_QUIT, "退出", true, None));
+
+    // Language submenu: switching is applied immediately and persisted.
+    let lang_menu = Submenu::new(crate::t!("语言", "Language"), true);
+    for lang in [Lang::Zh, Lang::En] {
+        let item = CheckMenuItem::builder()
+            .id(MenuId::new(format!("{}{}", MENU_LANG_PREFIX, lang.code())))
+            .text(lang.self_name())
+            .checked(crate::i18n::lang() == lang)
+            .build();
+        let _ = lang_menu.append(&item);
+    }
+    let _ = menu.append(&lang_menu);
+
+    let _ = menu.append(&MenuItem::with_id(
+        MENU_QUIT,
+        crate::t!("退出", "Quit"),
+        true,
+        None,
+    ));
     menu
 }
 
@@ -392,7 +476,10 @@ impl TrayApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.window_shown = false;
-            self.notice = Some("窗口已隐藏到托盘（托盘图标可再次打开，菜单「退出」可彻底关闭）".into());
+            self.notice = Some(crate::t!(
+                "窗口已隐藏到托盘（托盘图标可再次打开，菜单「退出」可彻底关闭）",
+                "The window was hidden to the tray (click the tray icon to reopen it, \"Quit\" in the menu closes it for good)"
+            ).into());
         }
     }
 
@@ -400,7 +487,7 @@ impl TrayApp {
         match self.try_save_draft() {
             Ok(warning) => {
                 self.error = warning;
-                self.notice = Some("已保存，转发层已生效".into());
+                self.notice = Some(crate::t!("已保存，转发层已生效", "Saved, the forwarder is up to date").into());
             }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
@@ -420,6 +507,7 @@ impl TrayApp {
             active_id: self.draft_active_id.clone(),
             auto_start: self.draft_autostart,
             log_requests: self.state.config.read().log_requests,
+            language: self.state.config.read().language.clone(),
         };
         if cfg.active_id.is_empty() || !cfg.upstreams.iter().any(|u| u.id == cfg.active_id) {
             cfg.active_id = cfg.upstreams.first().map(|u| u.id.clone()).unwrap_or_default();
@@ -427,7 +515,10 @@ impl TrayApp {
         // A failing autostart toggle must not block the upstream configuration.
         let mut warning = None;
         if let Err(e) = set_auto_start(cfg.auto_start) {
-            warning = Some(format!("开机自启设置失败（上游配置已正常保存）: {e:#}"));
+            warning = Some(crate::tf!(
+                "开机自启设置失败（上游配置已正常保存）: {e:#}",
+                "Could not change the start-at-login setting (the upstream configuration was saved): {e:#}"
+            ));
             cfg.auto_start = self.state.config.read().auto_start;
         }
         cfg.save()?;
@@ -457,20 +548,23 @@ impl TrayApp {
             .map(|u| u.name.clone())
             .unwrap_or_default();
         if let Err(e) = cfg.save() {
-            self.error = Some(format!("保存选择失败: {e:#}"));
+            self.error = Some(crate::tf!("保存选择失败: {e:#}", "Could not save the selection: {e:#}"));
             return;
         }
         self.refresh_menu(&cfg);
         self.draft_active_id = id.to_string();
         self.error = None;
-        self.notice = Some(format!("已切换到上游：{name}"));
+        self.notice = Some(crate::tf!("已切换到上游：{name}", "Switched to upstream: {name}").into());
     }
 
     fn toggle_autostart(&mut self) {
         let current = self.state.config.read().auto_start;
         let next = !current;
         if let Err(e) = set_auto_start(next) {
-            self.error = Some(format!("设置开机自启失败: {e:#}"));
+            self.error = Some(crate::tf!(
+                "设置开机自启失败: {e:#}",
+                "Could not set start-at-login: {e:#}"
+            ));
             return;
         }
         let cfg = {
@@ -479,17 +573,63 @@ impl TrayApp {
             guard.clone()
         };
         if let Err(e) = cfg.save() {
-            self.error = Some(format!("保存自启状态失败: {e:#}"));
+            self.error = Some(crate::tf!(
+                "保存自启状态失败: {e:#}",
+                "Could not save the start-at-login state: {e:#}"
+            ));
             return;
         }
         self.draft_autostart = next;
         self.refresh_menu(&cfg);
         self.error = None;
         self.notice = Some(if next {
-            "已开启开机自启".into()
+            crate::t!("已开启开机自启", "Start at login is now enabled").into()
         } else {
-            "已关闭开机自启".into()
+            crate::t!("已关闭开机自启", "Start at login is now disabled").into()
         });
+    }
+
+    /// Switch the interface language: apply it at once, persist it and rebuild
+    /// the tray menu and the window title in the new language.
+    fn apply_language(&mut self, lang: Lang) {
+        let changed = crate::i18n::lang() != lang;
+        crate::i18n::set_lang(lang);
+        let mut cfg = self.state.config.read().clone();
+        cfg.language = lang.code().to_string();
+        let saved = cfg.save();
+        *self.state.config.write() = cfg.clone();
+        self.refresh_menu(&cfg);
+        if let Some(ctx) = &self.ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title().to_string()));
+            ctx.request_repaint();
+        }
+        match saved {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(if changed {
+                    crate::tf!(
+                        "界面语言已切换为 {}",
+                        "The interface language was switched to {}",
+                        lang.self_name()
+                    )
+                    .into()
+                } else {
+                    crate::tf!(
+                        "界面语言：{}",
+                        "Interface language: {}",
+                        lang.self_name()
+                    )
+                    .into()
+                });
+            }
+            Err(e) => {
+                self.error = Some(crate::tf!(
+                    "界面语言已切换，但保存失败: {e:#}",
+                    "The interface language was switched, but saving failed: {e:#}"
+                ));
+                self.notice = None;
+            }
+        }
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -497,29 +637,52 @@ impl TrayApp {
             match ev {
                 UiEvent::Menu(id) => match parse_menu_action(&id) {
                     Some(MenuAction::SelectUpstream(uid)) => {
-                        crate::config::log_line(&format!("托盘菜单：切换上游 {uid}"));
+                        crate::config::log_line(&crate::tf!(
+                            "托盘菜单：切换上游 {uid}",
+                            "Tray menu: switch to upstream {uid}"
+                        ));
                         self.switch_to(&uid);
                     }
                     Some(MenuAction::OpenSettings) => {
-                        crate::config::log_line("托盘菜单：打开设置窗口");
+                        crate::config::log_line(crate::t!(
+                            "托盘菜单：打开设置窗口",
+                            "Tray menu: open the settings window"
+                        ));
                         self.sync_from_config();
                         self.show_window();
                     }
                     Some(MenuAction::ToggleAutostart) => {
-                        crate::config::log_line("托盘菜单：切换开机自启");
+                        crate::config::log_line(crate::t!(
+                            "托盘菜单：切换开机自启",
+                            "Tray menu: toggle start-at-login"
+                        ));
                         self.toggle_autostart();
                     }
+                    Some(MenuAction::SetLang(lang)) => {
+                        crate::config::log_line(&crate::tf!(
+                            "托盘菜单：切换界面语言到 {}",
+                            "Tray menu: switch the interface language to {}",
+                            lang.self_name()
+                        ));
+                        self.apply_language(lang);
+                    }
                     Some(MenuAction::Quit) => {
-                        crate::config::log_line("托盘菜单：退出");
+                        crate::config::log_line(crate::t!("托盘菜单：退出", "Tray menu: quit"));
                         self.quitting = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     None => {
-                        crate::config::log_line(&format!("托盘菜单：忽略未知菜单项 {id}"));
+                        crate::config::log_line(&crate::tf!(
+                            "托盘菜单：忽略未知菜单项 {id}",
+                            "Tray menu: ignoring unknown menu item {id}"
+                        ));
                     }
                 },
                 UiEvent::TrayClick => {
-                    crate::config::log_line("托盘图标：单击打开设置窗口");
+                    crate::config::log_line(crate::t!(
+                        "托盘图标：单击打开设置窗口",
+                        "Tray icon: click opens the settings window"
+                    ));
                     self.sync_from_config();
                     self.show_window();
                 }
@@ -538,8 +701,30 @@ impl eframe::App for TrayApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_close_request(ui.ctx());
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("API 转发层 · 本地 127.0.0.1 代理");
-            ui.small("APP 只需指向本地端口，托盘切换后面实际使用的上游；在途请求不会被切换打断。");
+            ui.heading(crate::t!(
+                "API 转发层 · 本地 127.0.0.1 代理",
+                "API Forwarder - local 127.0.0.1 proxy"
+            ));
+            ui.small(crate::t!(
+                "APP 只需指向本地端口，托盘切换后面实际使用的上游；在途请求不会被切换打断。",
+                "Point your app at the local port; the tray switches which upstream is actually used. In-flight requests are never interrupted."
+            ));
+            ui.separator();
+
+            // Language picker: switching takes effect immediately.
+            let mut lang_click: Option<Lang> = None;
+            ui.horizontal(|ui| {
+                ui.label(crate::t!("界面语言", "Interface language"));
+                if ui.button(Lang::Zh.self_name()).clicked() {
+                    lang_click = Some(Lang::Zh);
+                }
+                if ui.button(Lang::En.self_name()).clicked() {
+                    lang_click = Some(Lang::En);
+                }
+            });
+            if let Some(lang) = lang_click {
+                self.apply_language(lang);
+            }
             ui.separator();
 
             let (bound, proxy_error) = {
@@ -547,13 +732,20 @@ impl eframe::App for TrayApp {
                 (st.bound.map(|a| a.to_string()), st.error.clone())
             };
             ui.horizontal(|ui| {
-                ui.label("监听地址");
+                ui.label(crate::t!("监听地址", "Listen address"));
                 match &bound {
                     Some(addr) => {
                         ui.label(egui::RichText::new(addr.clone()).strong().color(egui::Color32::from_rgb(40, 170, 90)));
                     }
                     None => {
-                        ui.label(egui::RichText::new("未监听（端口被占用？）").strong().color(egui::Color32::RED));
+                        ui.label(
+                            egui::RichText::new(crate::t!(
+                                "未监听（端口被占用？）",
+                                "Not listening (port in use?)"
+                            ))
+                            .strong()
+                            .color(egui::Color32::RED),
+                        );
                     }
                 }
                 if let Some(e) = &proxy_error {
@@ -562,15 +754,15 @@ impl eframe::App for TrayApp {
             });
 
             ui.horizontal(|ui| {
-                ui.label("监听端口");
+                ui.label(crate::t!("监听端口", "Listen port"));
                 ui.add(egui::DragValue::new(&mut self.draft_port).range(1..=65535));
-                ui.label("当前上游");
+                ui.label(crate::t!("当前上游", "Active upstream"));
                 let active_name = self.draft.iter()
                     .find(|u| u.id == self.draft_active_id)
-                    .map(|u| u.name.clone()).unwrap_or_else(|| "(未选择)".into());
+                    .map(|u| u.name.clone()).unwrap_or_else(|| crate::t!("(未选择)", "(none)").into());
                 ui.label(egui::RichText::new(active_name).strong().color(egui::Color32::from_rgb(60, 140, 240)));
-                ui.checkbox(&mut self.draft_autostart, "开机自启");
-                if ui.button("保存全部").clicked() { self.save_draft(); }
+                ui.checkbox(&mut self.draft_autostart, crate::t!("开机自启", "Start at login"));
+                if ui.button(crate::t!("保存全部", "Save all")).clicked() { self.save_draft(); }
             });
             if let Some(err) = &self.error { ui.colored_label(egui::Color32::RED, err); }
             if let Some(ok) = &self.notice { ui.colored_label(egui::Color32::from_rgb(40, 170, 90), ok); }
@@ -579,22 +771,28 @@ impl eframe::App for TrayApp {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(210.0);
-                    ui.label("上游列表");
+                    ui.label(crate::t!("上游列表", "Upstreams"));
+                    let preset_label = preset_name(self.preset_idx, crate::i18n::lang());
                     ui.horizontal(|ui| {
-                        if ui.button("＋ 新增").clicked() {
+                        if ui.button(crate::t!("＋ 新增", "+ Add")).clicked() {
                             self.save_editor();
-                            let (n, u, h, p) = PRESETS[self.preset_idx];
-                            let mut up = Upstream::new(n, u);
-                            up.auth_header = h.into();
-                            up.auth_prefix = p.into();
+                            let (zh_name, en_name, url, header, prefix) = PRESETS[self.preset_idx];
+                            let name = match crate::i18n::lang() {
+                                Lang::Zh => zh_name,
+                                Lang::En => en_name,
+                            };
+                            let mut up = Upstream::new(name, url);
+                            up.auth_header = header.into();
+                            up.auth_prefix = prefix.into();
                             self.draft.push(up);
                             self.selected = self.draft.len() - 1;
                             self.load_editor();
                             self.notice = None;
                         }
                         ui.add(egui::DragValue::new(&mut self.preset_idx).range(0..=PRESETS.len() - 1));
-                        ui.small("模板");
+                        ui.small(crate::t!("模板", "Template"));
                     });
+                    ui.small(preset_label);
                     egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                         for i in 0..self.draft.len() {
                             let u = &self.draft[i];
@@ -608,17 +806,17 @@ impl eframe::App for TrayApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("上移").clicked() && self.selected > 0 {
+                        if ui.button(crate::t!("上移", "Move up")).clicked() && self.selected > 0 {
                             self.save_editor();
                             self.draft.swap(self.selected, self.selected - 1);
                             self.selected -= 1;
                         }
-                        if ui.button("下移").clicked() && self.selected + 1 < self.draft.len() {
+                        if ui.button(crate::t!("下移", "Move down")).clicked() && self.selected + 1 < self.draft.len() {
                             self.save_editor();
                             self.draft.swap(self.selected, self.selected + 1);
                             self.selected += 1;
                         }
-                        if ui.button("删除").clicked() && !self.draft.is_empty() {
+                        if ui.button(crate::t!("删除", "Delete")).clicked() && !self.draft.is_empty() {
                             self.draft.remove(self.selected);
                             if self.selected >= self.draft.len() {
                                 self.selected = self.draft.len().saturating_sub(1);
@@ -629,7 +827,7 @@ impl eframe::App for TrayApp {
                             self.load_editor();
                         }
                     });
-                    if ui.button("设为此上游").clicked() {
+                    if ui.button(crate::t!("设为此上游", "Use as active")).clicked() {
                         let new_id = self.draft.get(self.selected).map(|u| u.id.clone());
                         if let Some(id) = new_id {
                             match self.try_save_draft() {
@@ -646,9 +844,9 @@ impl eframe::App for TrayApp {
 
                 if let Some(u) = self.draft.get_mut(self.selected) {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("编辑上游").strong());
+                        ui.label(egui::RichText::new(crate::t!("编辑上游", "Edit upstream")).strong());
                         ui.horizontal(|ui| {
-                            ui.label("名称");
+                            ui.label(crate::t!("名称", "Name"));
                             ui.text_edit_singleline(&mut u.name);
                         });
                         ui.horizontal(|ui| {
@@ -658,24 +856,36 @@ impl eframe::App for TrayApp {
                         ui.horizontal(|ui| {
                             ui.label("API Key");
                             ui.add(egui::TextEdit::singleline(&mut u.api_key).password(true).desired_width(320.0));
-                            ui.small("保存时本机 DPAPI 加密落盘");
+                            ui.small(crate::t!(
+                                "保存时本机 DPAPI 加密落盘",
+                                "Encrypted with DPAPI on this machine when saved"
+                            ));
                         });
                         ui.horizontal(|ui| {
-                            ui.label("鉴权头");
+                            ui.label(crate::t!("鉴权头", "Auth header"));
                             ui.text_edit_singleline(&mut u.auth_header);
-                            ui.label("前缀");
+                            ui.label(crate::t!("前缀", "Prefix"));
                             ui.text_edit_singleline(&mut u.auth_prefix);
-                            ui.label("超时(s)");
+                            ui.label(crate::t!("超时(s)", "Timeout (s)"));
                             ui.add(egui::DragValue::new(&mut u.timeout_secs).range(0..=3600));
                         });
-                        ui.label("额外请求头（每行 Key=Value，可选）");
+                        ui.label(crate::t!(
+                            "额外请求头（每行 Key=Value，可选）",
+                            "Extra request headers (one Key=Value per line, optional)"
+                        ));
                         ui.add(egui::TextEdit::multiline(&mut self.headers_text).desired_rows(3).desired_width(f32::INFINITY));
-                        ui.label("模型别名（每行 统一名=上游真实名，可选；响应 model 会反向改回）");
+                        ui.label(crate::t!(
+                            "模型别名（每行 统一名=上游真实名，可选；响应 model 会反向改回）",
+                            "Model aliases (one alias=real-name per line, optional; the response model is rewritten back)"
+                        ));
                         ui.add(egui::TextEdit::multiline(&mut self.models_text).desired_rows(3).desired_width(f32::INFINITY));
                         ui.small(format!("本地调用示例: curl http://127.0.0.1:{}/v1/chat/completions -d '{{\"model\":\"...\",\"messages\":[]}}'", self.draft_port));
                     });
                 } else {
-                    ui.label("暂无上游，点击「＋ 新增」添加一个。");
+                    ui.label(crate::t!(
+                        "暂无上游，点击「＋ 新增」添加一个。",
+                        "No upstream yet - click \"+ Add\" to create one."
+                    ));
                 }
             });
         });
@@ -707,6 +917,16 @@ mod tests {
         assert_eq!(parse_menu_action(""), None);
     }
 
+    /// The language entries of the tray menu must map to exactly one language
+    /// each; an unknown code may not silently fall back to a language.
+    #[test]
+    fn maps_language_menu_ids() {
+        assert_eq!(parse_menu_action("lang::zh"), Some(MenuAction::SetLang(Lang::Zh)));
+        assert_eq!(parse_menu_action("lang::en"), Some(MenuAction::SetLang(Lang::En)));
+        assert_eq!(parse_menu_action("lang::"), None);
+        assert_eq!(parse_menu_action("lang::klingon"), None);
+    }
+
     /// The key/value editor is how headers and model aliases are entered; a
     /// parsing slip here silently drops configuration.
     #[test]
@@ -721,5 +941,12 @@ mod tests {
         assert_eq!(parsed.get("A").map(String::as_str), Some("1"));
         assert_eq!(parsed.get("B").map(String::as_str), Some("2"));
         assert_eq!(parsed.len(), 2);
+    }
+
+    /// The preset names follow the interface language.
+    #[test]
+    fn preset_names_follow_the_language() {
+        assert_eq!(preset_name(2, Lang::Zh), "OpenAI 兼容通用");
+        assert_eq!(preset_name(2, Lang::En), "Generic OpenAI-compatible");
     }
 }

@@ -87,12 +87,12 @@ pub async fn serve(state: Arc<ProxyState>, mut shutdown: watch::Receiver<bool>) 
         let port = state.config.read().port;
         let addr: SocketAddr = format!("127.0.0.1:{port}")
             .parse()
-            .with_context(|| format!("无效监听端口 {port}"))?;
+            .with_context(|| crate::tf!("无效监听端口 {port}", "Invalid listen port {port}"))?;
 
         if bound_addr != Some(addr) {
             match TcpListener::bind(addr).await {
                 Ok(l) => {
-                    crate::config::log_line(&format!("[local-api-switch] 监听 http://{addr}"));
+                    crate::config::log_line(&crate::tf!("[local-api-switch] 监听 http://{addr}", "[local-api-switch] listening on http://{addr}"));
                     listener = Some(Arc::new(l));
                     bound_addr = Some(addr);
                     {
@@ -102,7 +102,7 @@ pub async fn serve(state: Arc<ProxyState>, mut shutdown: watch::Receiver<bool>) 
                     }
                 }
                 Err(e) => {
-                    let msg = format!("无法监听 {addr}（端口可能被占用）: {e}");
+                    let msg = crate::tf!("无法监听 {addr}（端口可能被占用）: {e}", "Cannot listen on {addr} (the port may be in use): {e}");
                     crate::config::log_line(&format!("[local-api-switch] {msg}"));
                     {
                         let mut st = state.status.write();
@@ -149,7 +149,7 @@ pub async fn serve(state: Arc<ProxyState>, mut shutdown: watch::Receiver<bool>) 
                     .catch_unwind()
                     .await;
                     if result.is_err() {
-                        crate::config::log_line("[local-api-switch] 连接处理异常已隔离");
+                        crate::config::log_line(crate::t!("[local-api-switch] 连接处理异常已隔离", "[local-api-switch] an error while handling a connection was isolated"));
                     }
                 });
             }
@@ -223,7 +223,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
                 return json_body(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "no_upstream",
-                    "没有可用的上游，请在托盘配置并选择一个上游",
+                    crate::t!("没有可用的上游，请在托盘配置并选择一个上游", "No usable upstream: configure one in the tray and select it"),
                 );
             }
         }
@@ -270,7 +270,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
                 return json_body(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "body_too_large",
-                    "请求体过大，无法在内存中改写模型名",
+                    crate::t!("请求体过大，无法在内存中改写模型名", "The request body is too large to rewrite the model name in memory"),
                 );
             }
         };
@@ -313,7 +313,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
     }
     let out = match out.body(body) {
         Ok(v) => v,
-        Err(e) => return json_body(StatusCode::BAD_REQUEST, "build_failed", &format!("构造上游请求失败: {e}")),
+        Err(e) => return json_body(StatusCode::BAD_REQUEST, "build_failed", &crate::tf!("构造上游请求失败: {e}", "Cannot build the upstream request: {e}")),
     };
 
     let timeout = if upstream.timeout_secs > 0 {
@@ -322,7 +322,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
         None
     };
     let call = async {
-        let resp = state.client.request(out).await.map_err(|e| format!("连接上游失败: {e}"))?;
+        let resp = state.client.request(out).await.map_err(|e| crate::tf!("连接上游失败: {e}", "Cannot reach the upstream: {e}"))?;
         let status = resp.status();
         let is_sse = resp.headers().get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -345,7 +345,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
                 .map_err(|e| e.to_string())
         } else {
             let bytes = upstream_body.collect().await
-                .map_err(|e| format!("读取上游响应失败: {e}"))?.to_bytes();
+                .map_err(|e| crate::tf!("读取上游响应失败: {e}", "Cannot read the upstream response: {e}"))?.to_bytes();
             let bytes = if status.is_success() {
                 rewrite_response(&bytes, &upstream.model_map, response_path(&path))
             } else {
@@ -361,7 +361,7 @@ async fn handle(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Resp
     let result = match timeout {
         Some(d) => match tokio::time::timeout(d, call).await {
             Ok(r) => r,
-            Err(_) => Err(format!("上游超时（{}s）", d.as_secs())),
+            Err(_) => Err(crate::tf!("上游超时（{}s）", "The upstream timed out ({}s)", d.as_secs())),
         },
         None => call.await,
     };
@@ -398,8 +398,9 @@ fn upstream_headers(upstream: &Upstream) -> Vec<(HeaderName, HeaderValue)> {
     if key.starts_with("enc:") {
         // The key could not be decrypted when the config was loaded: sending the
         // ciphertext would be worse than sending nothing.
-        crate::config::log_line(&format!(
+        crate::config::log_line(&crate::tf!(
             "[local-api-switch] 上游 {} 的 API Key 仍处于加密状态（解密失败），未注入鉴权头",
+            "[local-api-switch] The API key of upstream {} is still encrypted (decryption failed); no auth header is injected",
             upstream.name
         ));
     } else if !key.is_empty() {
@@ -420,7 +421,7 @@ fn upstream_headers(upstream: &Upstream) -> Vec<(HeaderName, HeaderValue)> {
 fn build_target(upstream: &Upstream, path: &str, query: &str) -> std::result::Result<Uri, String> {
     let prefix = upstream.base_prefix();
     if !prefix.starts_with("http://") && !prefix.starts_with("https://") {
-        return Err("上游 base_url 必须以 http:// 或 https:// 开头".into());
+        return Err(crate::t!("上游 base_url 必须以 http:// 或 https:// 开头", "The upstream base_url must start with http:// or https://").into());
     }
     // Clients commonly call http://127.0.0.1:6688/v1/chat/completions.
     // If the upstream base already ends with /v1, strip the leading /v1 to avoid /v1/v1/...
@@ -439,7 +440,7 @@ fn build_target(upstream: &Upstream, path: &str, query: &str) -> std::result::Re
         url.push('?');
         url.push_str(query);
     }
-    Uri::try_from(&url).map_err(|e| format!("无效上游 URL: {e}"))
+    Uri::try_from(&url).map_err(|e| crate::tf!("无效上游 URL: {e}", "Invalid upstream URL: {e}"))
 }
 
 fn rewrite_model(body: &[u8], map: &std::collections::HashMap<String, String>) -> Bytes {

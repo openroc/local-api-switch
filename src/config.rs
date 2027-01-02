@@ -146,6 +146,9 @@ pub struct Config {
     /// Log request summaries (never logs keys or bodies).
     #[serde(default = "default_true")]
     pub log_requests: bool,
+    /// Interface language: `zh` or `en`.
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_port() -> u16 {
@@ -156,6 +159,9 @@ fn default_bind() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_language() -> String {
+    crate::i18n::Lang::Zh.code().to_string()
 }
 
 impl Default for Config {
@@ -173,6 +179,7 @@ impl Default for Config {
             active_id: String::new(),
             auto_start: false,
             log_requests: true,
+            language: default_language(),
         }
     }
 }
@@ -183,21 +190,37 @@ impl Config {
     pub fn load() -> (Config, Option<String>) {
         let path = match config_path() {
             Ok(p) => p,
-            Err(e) => return (Config::default(), Some(format!("无法确定配置路径: {e:#}"))),
+            Err(e) => {
+                return (
+                    Config::default(),
+                    Some(crate::tf!("无法确定配置路径: {e:#}", "Cannot determine the config path: {e:#}")),
+                )
+            }
         };
         if !path.exists() {
             let cfg = Config::default();
             if let Err(e) = cfg.save() {
-                return (cfg, Some(format!("创建默认配置失败: {e:#}")));
+                return (
+                    cfg,
+                    Some(crate::tf!("创建默认配置失败: {e:#}", "Cannot write the default config: {e:#}")),
+                );
             }
             return (cfg, None);
         }
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(e) => return (Config::default(), Some(format!("读取配置失败: {e:#}"))),
+            Err(e) => {
+                return (
+                    Config::default(),
+                    Some(crate::tf!("读取配置失败: {e:#}", "Cannot read the config: {e:#}")),
+                )
+            }
         };
         match toml::from_str::<Config>(&text) {
             Ok(mut cfg) => {
+                // The stored language applies to everything from here on,
+                // including the messages this function produces.
+                crate::i18n::set_lang(crate::i18n::Lang::from_code(&cfg.language));
                 if cfg.active_id.is_empty() || !cfg.upstreams.iter().any(|u| u.id == cfg.active_id) {
                     cfg.active_id = cfg.upstreams.first().map(|u| u.id.clone()).unwrap_or_default();
                 }
@@ -212,8 +235,9 @@ impl Config {
                                 // Keep the ciphertext on disk untouched: re-encrypting it
                                 // would bury it under another layer and make it unrecoverable.
                                 u.key_unresolved = true;
-                                warnings.push(format!(
+                                warnings.push(crate::tf!(
                                     "上游「{}」的 API Key 解密失败，已保留原加密值（该上游不会注入鉴权头）: {e:#}",
+                                    "Cannot decrypt the API key of upstream \"{}\"; the encrypted value was kept (no auth header is sent for it): {e:#}",
                                     u.name
                                 ));
                             }
@@ -225,11 +249,13 @@ impl Config {
                 } else {
                     Some(warnings.join("\n"))
                 };
-                append_startup_log(&format!(
-                    "配置已载入：{} 个上游，端口 {}，当前上游 {:?}",
+                append_startup_log(&crate::tf!(
+                    "配置已载入：{} 个上游，端口 {}，当前上游 {:?}，界面语言 {}",
+                    "Config loaded: {} upstreams, port {}, active upstream {:?}, UI language {}",
                     cfg.upstreams.len(),
                     cfg.port,
-                    cfg.active_id
+                    cfg.active_id,
+                    crate::i18n::lang().code()
                 ));
                 (cfg, warning)
             }
@@ -244,8 +270,9 @@ impl Config {
                 let _ = std::fs::copy(&path, &backup);
                 let cfg = Config::default();
                 let _ = cfg.save();
-                let msg = format!(
+                let msg = crate::tf!(
                     "配置文件解析失败，已备份原文件为 {} 并载入默认配置（如需恢复，请把该备份改名回 config.toml）: {e:#}",
+                    "Cannot parse the config file; the original was backed up as {} and the defaults were loaded (to restore it, rename the backup back to config.toml): {e:#}",
                     backup.file_name().unwrap_or_default().to_string_lossy()
                 );
                 append_startup_log(&msg);
@@ -395,6 +422,19 @@ base_url = "http://127.0.0.1:18681/v1"
         let again: Config = toml::from_str(&text).expect("saved config must parse");
         assert_eq!(again.upstreams[1].model_map["alias-model"], "real-b");
     }
+}
+
+/// Read only the interface language from the config file.
+///
+/// The full [`Config::load`] has side effects (it rewrites a broken file), so
+/// the start-up code uses this read-only probe to speak the user's language
+/// even before the configuration is loaded.
+pub fn detect_language() -> Option<crate::i18n::Lang> {
+    let path = config_path().ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: toml::Value = toml::from_str(&text).ok()?;
+    let code = value.get("language")?.as_str()?;
+    Some(crate::i18n::Lang::from_code(code))
 }
 
 pub fn config_path() -> Result<PathBuf> {
