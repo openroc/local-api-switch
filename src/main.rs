@@ -7,6 +7,7 @@ mod i18n;
 mod probe;
 mod proxy;
 mod tray;
+mod win;
 
 use anyhow::Result;
 use std::sync::Arc;

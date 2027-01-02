@@ -223,6 +223,11 @@ struct TrayApp {
     /// window must stay in the tray: eframe shows the window after the first
     /// frame regardless of `with_visible(false)`.
     window_shown: bool,
+    /// Set when the window was asked to come back. The Win32 restore runs in
+    /// the next frame, because `egui` only tells `winit` to show the window at
+    /// the end of the current frame, and `SW_SHOW` does not undo a minimized
+    /// window.
+    pending_restore: bool,
 }
 
 pub fn run(
@@ -291,6 +296,7 @@ pub fn run(
         preset_idx: 0,
         quitting: false,
         window_shown: false,
+        pending_restore: false,
     };
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -501,25 +507,88 @@ impl TrayApp {
 
     fn refresh_menu(&mut self, cfg: &Config) {
         let menu = build_menu(cfg);
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_menu(Some(Box::new(menu.clone())));
+            // The window may be sitting in the tray: then the tooltip says so.
+            let tooltip = if self.window_shown {
+                self.tooltip_text()
+            } else {
+                self.hidden_tooltip_text()
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+        self.menu = Some(menu);
+    }
+
+    /// The text that the tray icon shows when the mouse rests on it.
+    ///
+    /// It tells the user where the forwarder listens, and while the settings
+    /// window sits in the tray it says so: the window itself is gone after the
+    /// close button was used, so there is nowhere else to explain it.
+    fn tooltip_text(&self) -> String {
         let bound = self
             .state
             .status
             .read()
             .bound
             .map(|a| a.to_string())
-            .unwrap_or_else(|| cfg.listen_addr());
+            .unwrap_or_else(|| self.state.config.read().listen_addr());
+        format!("local-api-switch · {bound}")
+    }
+
+    /// The tooltip of a window that was closed to the tray.
+    fn hidden_tooltip_text(&self) -> String {
+        format!(
+            "local-api-switch · {}",
+            crate::t!(
+                "设置窗口已隐藏到托盘，点击图标可重新打开",
+                "the settings window is in the tray, click the icon to open it again"
+            )
+        )
+    }
+
+    /// Write a new tooltip to the tray icon.
+    fn set_tooltip(&self, text: String) {
         if let Some(tray) = &self.tray {
-            let _ = tray.set_menu(Some(Box::new(menu.clone())));
-            let _ = tray.set_tooltip(Some(format!("local-api-switch · {bound}")));
+            let _ = tray.set_tooltip(Some(text));
         }
-        self.menu = Some(menu);
     }
 
     fn show_window(&mut self) {
         self.window_shown = true;
+        self.set_tooltip(self.tooltip_text());
+        // The restore itself happens in the next frame: `egui` only passes the
+        // "show" command to `winit` at the end of this frame, and a window that
+        // was minimized stays minimized under `SW_SHOW`.
+        self.pending_restore = true;
         if let Some(ctx) = &self.ctx {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Make sure the frame that restores the window really happens.
+            ctx.request_repaint();
+        }
+    }
+
+    /// Bring the settings window back in front of the user.
+    ///
+    /// Windows keeps a minimized window minimized when it is only told to
+    /// become visible, and this window has no task bar button, so a minimized
+    /// window would be unreachable. Win32 restores it directly.
+    fn restore_window(&mut self) {
+        if !self.pending_restore {
+            return;
+        }
+        self.pending_restore = false;
+        let title = window_title();
+        match crate::win::show(title) {
+            Some(hwnd) => crate::config::log_line(&crate::tf!(
+                "窗口已显示：hwnd=0x{hwnd:x}",
+                "Window shown: hwnd=0x{hwnd:x}"
+            )),
+            None => crate::config::log_line(crate::t!(
+                "窗口已请求显示，但没有找到窗口句柄",
+                "The window was asked to show, but no window handle was found"
+            )),
         }
     }
 
@@ -541,20 +610,39 @@ impl TrayApp {
 
     /// Turn a window-close request into "hide to tray" unless the user asked
     /// for a real shutdown.
+    ///
+    /// The request is handled in one place only, in the frame logic: the same
+    /// request used to be handled twice per frame, once here and once while
+    /// drawing, which made the behaviour hard to follow.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         if self.quitting {
             return;
         }
         let requested = ctx.input(|i| i.viewport().close_requested());
-        if requested {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.window_shown = false;
-            self.notice = Some(crate::t!(
-                "窗口已隐藏到托盘（托盘图标可再次打开，菜单「退出」可彻底关闭）",
-                "The window was hidden to the tray (click the tray icon to reopen it, \"Quit\" in the menu closes it for good)"
-            ).into());
+        if !requested {
+            return;
         }
+        let title = window_title();
+        let state = crate::win::describe(title).unwrap_or_default();
+        crate::config::log_line(&crate::tf!(
+            "窗口收到关闭请求：隐藏到托盘（{state}）",
+            "Window close requested: hiding to the tray ({state})"
+        ));
+
+        // Keep the window alive: the app stays in the tray.
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // And make sure it really disappears, even if the command above is
+        // lost somewhere between `egui` and `winit`.
+        crate::win::hide(title);
+
+        self.window_shown = false;
+        self.pending_restore = false;
+        self.set_tooltip(self.hidden_tooltip_text());
+        self.notice = Some(crate::t!(
+            "窗口已隐藏到托盘（托盘图标可再次打开，菜单「退出」可彻底关闭）",
+            "The window was hidden to the tray (click the tray icon to reopen it, \"Quit\" in the menu closes it for good)"
+        ).into());
     }
 
     fn save_draft(&mut self) {
@@ -854,6 +942,9 @@ impl TrayApp {
 
 impl eframe::App for TrayApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The restore has to run before the "show" command of the previous
+        // frame is applied, so it belongs at the very top.
+        self.restore_window();
         self.poll_events(ctx);
         self.keep_hidden_until_opened(ctx);
         self.handle_close_request(ctx);
@@ -871,7 +962,6 @@ impl TrayApp {
     /// tooltip, so the window itself shows nothing but the controls and the
     /// current state.
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
-        self.handle_close_request(ui.ctx());
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.draw_top_bar(ui);
@@ -1484,6 +1574,7 @@ mod tests {
             preset_idx: 0,
             quitting: false,
             window_shown: true,
+            pending_restore: false,
         }
     }
 
@@ -1861,6 +1952,49 @@ mod tests {
         assert_eq!(cfg.upstreams[0].api_key, "sk-brand-new");
         assert_eq!(cfg.upstreams[0].id, app.draft[0].id);
         assert_eq!(cfg.active_id, app.draft[0].id);
+    }
+
+    /// The close button of the window must hide the window to the tray.
+    ///
+    /// Bug report: "the settings window cannot be closed". The close request
+    /// has to be turned into a hide, the close itself has to be cancelled
+    /// (otherwise the app would quit), and the window must not be shown again
+    /// by the next frame.
+    #[test]
+    fn a_close_request_hides_the_window_to_the_tray() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut output = ctx.run_ui(raw, |ui| {
+            app.handle_close_request(ui.ctx());
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            !app.window_shown,
+            "the window must be hidden after a close request"
+        );
+        assert!(
+            !app.pending_restore,
+            "a hidden window must not be restored again"
+        );
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            commands.contains(&egui::ViewportCommand::CancelClose),
+            "the close request must be cancelled, otherwise the app quits: {commands:?}"
+        );
+        assert!(
+            commands.contains(&egui::ViewportCommand::Visible(false)),
+            "the window must be hidden: {commands:?}"
+        );
     }
 
     /// The artwork is embedded in the executable: if it cannot be decoded, the
