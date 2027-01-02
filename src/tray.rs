@@ -256,12 +256,16 @@ pub fn run(state: Arc<ProxyState>, start_warning: Option<String>) -> Result<()> 
         window_shown: false,
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([860.0, 620.0])
+        .with_title(window_title())
+        .with_visible(false)
+        .with_taskbar(false);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 620.0])
-            .with_title(window_title())
-            .with_visible(false)
-            .with_taskbar(false),
+        viewport,
         ..Default::default()
     };
 
@@ -301,7 +305,36 @@ fn wake(slot: &Arc<Mutex<Option<egui::Context>>>) {
     }
 }
 
+/// The tray icon: the artwork that ships with the program, decoded at
+/// runtime so the executable stays a single file.
 fn make_icon() -> Icon {
+    const TRAY_PNG: &[u8] = include_bytes!("../assets/icon-32.png");
+    icon_from_png(TRAY_PNG).unwrap_or_else(fallback_icon)
+}
+
+/// Decode an embedded PNG into a tray icon.
+fn icon_from_png(data: &[u8]) -> Option<Icon> {
+    let img = image::load_from_memory(data).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Icon::from_rgba(rgba.into_raw(), w, h).ok()
+}
+
+/// The window icon of the settings window.
+fn window_icon() -> Option<egui::IconData> {
+    const WINDOW_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(WINDOW_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// A plain badge, used only when the embedded artwork cannot be decoded.
+fn fallback_icon() -> Icon {
     let size = 32u32;
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
@@ -931,6 +964,20 @@ impl eframe::App for TrayApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The artwork is embedded in the executable: if it cannot be decoded, the
+    /// tray would silently fall back to a plain blue badge.
+    #[test]
+    fn embedded_icons_decode() {
+        let tray = image::load_from_memory(include_bytes!("../assets/icon-32.png"))
+            .expect("the embedded tray icon must decode");
+        assert_eq!((tray.width(), tray.height()), (32, 32));
+        assert!(icon_from_png(include_bytes!("../assets/icon-32.png")).is_some());
+
+        let window = window_icon().expect("the embedded window icon must decode");
+        assert_eq!((window.width, window.height), (256, 256));
+        assert_eq!(window.rgba.len(), 256 * 256 * 4);
+    }
 
     /// The tray menu is the only way to switch upstreams, so the id -> action
     /// mapping must be exact: a wrong mapping switches the wrong upstream or
