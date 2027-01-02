@@ -311,7 +311,11 @@ pub fn run(
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
         .with_icon(icon)
-        .with_tooltip(format!("local-api-switch · {}", cfg.listen_addr()))
+        .with_tooltip(format!(
+            "local-api-switch · {} · {}",
+            active_name(&cfg),
+            cfg.listen_addr()
+        ))
         .with_menu_on_left_click(false)
         .build()?;
 
@@ -580,6 +584,16 @@ fn toggle_alias(models_text: &str, model: &str) -> String {
     out
 }
 
+/// The name of the API that is in use right now.
+///
+/// The tooltip of the tray icon shows it: the question the mouse is asked most
+/// often is which upstream the forwarder talks to.
+fn active_name(cfg: &Config) -> String {
+    cfg.active()
+        .map(|u| u.name.clone())
+        .unwrap_or_else(|| crate::t!("没有上游", "no upstream").to_string())
+}
+
 impl TrayApp {
     fn sync_from_config(&mut self) {
         let cfg = self.state.config.read().clone();
@@ -643,9 +657,10 @@ impl TrayApp {
 
     /// The text that the tray icon shows when the mouse rests on it.
     ///
-    /// It tells the user where the forwarder listens, and while the settings
-    /// window sits in the tray it says so: the window itself is gone after the
-    /// close button was used, so there is nowhere else to explain it.
+    /// It names the API that is in use right now - that is the question the
+    /// mouse is asked most often - and where the forwarder listens. While the
+    /// settings window sits in the tray it says so: the window itself is gone
+    /// after the close button was used, so there is nowhere else to explain it.
     fn tooltip_text(&self) -> String {
         let bound = self
             .state
@@ -654,13 +669,14 @@ impl TrayApp {
             .bound
             .map(|a| a.to_string())
             .unwrap_or_else(|| self.state.config.read().listen_addr());
-        format!("local-api-switch · {bound}")
+        format!("local-api-switch · {} · {bound}", active_name(&self.state.config.read()))
     }
 
     /// The tooltip of a window that was closed to the tray.
     fn hidden_tooltip_text(&self) -> String {
         format!(
-            "local-api-switch · {}",
+            "local-api-switch · {} · {}",
+            active_name(&self.state.config.read()),
             crate::t!(
                 "设置窗口已隐藏到托盘，点击图标可重新打开",
                 "the settings window is in the tray, click the icon to open it again"
@@ -2394,6 +2410,39 @@ mod tests {
             "a click must not write the other model too: {aliases:?}"
         );
         eprintln!("the model row was clicked at {pos:?}");
+    }
+
+    /// The tooltip of the tray icon must name the API that is in use.
+    ///
+    /// The mouse resting on the tray icon is the question "which upstream am
+    /// I talking to right now?" - the answer belongs into the tooltip.
+    #[test]
+    fn the_tray_tooltip_names_the_api_in_use() {
+        let mut app = headless_app();
+        let tooltip = app.tooltip_text();
+        assert!(
+            tooltip.contains("Test upstream"),
+            "the tooltip must name the upstream in use: {tooltip}"
+        );
+        let hidden = app.hidden_tooltip_text();
+        assert!(
+            hidden.contains("Test upstream"),
+            "the tooltip of the hidden window must name it as well: {hidden}"
+        );
+
+        // Switching the upstream changes the name in the tooltip.
+        let second = Upstream::new("Second upstream", "http://127.0.0.1:4000/v1");
+        let second_id = second.id.clone();
+        {
+            let mut cfg = app.state.config.write();
+            cfg.upstreams.push(second);
+            cfg.active_id = second_id;
+        }
+        let tooltip = app.tooltip_text();
+        assert!(
+            tooltip.contains("Second upstream") && !tooltip.contains("Test upstream"),
+            "the tooltip must follow the switch: {tooltip}"
+        );
     }
 
     /// The window must stay compact.
